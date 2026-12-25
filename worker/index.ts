@@ -791,16 +791,19 @@ app.post('/api/import/reel', async (c) => {
     );
   }
 
-  const [transcriptOutcome, captionOutcome] = await Promise.allSettled([
-    defaultTranscriptProvider.startTranscript(normalized.normalizedUrl, supadataApiKey),
-    defaultTranscriptProvider.fetchMetadataCaption(normalized.normalizedUrl, supadataApiKey),
-  ]);
-
-  const caption = captionOutcome.status === 'fulfilled' ? captionOutcome.value : '';
-  const aiRunner = toAiRunner(ai);
-
-  if (transcriptOutcome.status === 'rejected') {
-    const err = transcriptOutcome.reason;
+  let transcriptResult;
+  try {
+    transcriptResult = await defaultTranscriptProvider.startTranscript(
+      normalized.normalizedUrl,
+      supadataApiKey
+    );
+  } catch (err) {
+    // Only call Supadata metadata as a fallback when transcript fails (saves credits & avoids concurrency limits).
+    const caption = await defaultTranscriptProvider.fetchMetadataCaption(
+      normalized.normalizedUrl,
+      supadataApiKey
+    );
+    const aiRunner = toAiRunner(ai);
     if (caption.trim().length >= MIN_PASTED_TEXT_LENGTH) {
       try {
         const result = await runTextExtractionAndResolve(aiRunner, caption, {
@@ -834,15 +837,14 @@ app.post('/api/import/reel', async (c) => {
     return jsonError(c, 502, safeMessage);
   }
 
-  const transcriptResult = transcriptOutcome.value;
+  const aiRunner = toAiRunner(ai);
   if (transcriptResult.status === 'pending') {
-    const trimmedCaption = caption.trim().slice(0, MAX_PENDING_CAPTION_LENGTH);
     const jobToken = await signReelJobToken(
       {
         userId: auth.user.id,
         jobId: transcriptResult.jobId,
         normalizedUrl: normalized.normalizedUrl,
-        caption: trimmedCaption,
+        caption: '',
       },
       auth.secret
     );
@@ -853,13 +855,18 @@ app.post('/api/import/reel', async (c) => {
       normalizedUrl: normalized.normalizedUrl,
       platform: normalized.platform,
     };
-    if (trimmedCaption) {
-      pending.caption = trimmedCaption;
-    }
     return c.json(pending, 202);
   }
 
-  const combinedText = mergeCaptionAndTranscript(caption, transcriptResult.text);
+  let combinedText = mergeCaptionAndTranscript('', transcriptResult.text);
+  if (combinedText.length < MIN_PASTED_TEXT_LENGTH) {
+    // Silent/music-only reel: try metadata caption once before giving up.
+    const caption = await defaultTranscriptProvider.fetchMetadataCaption(
+      normalized.normalizedUrl,
+      supadataApiKey
+    );
+    combinedText = mergeCaptionAndTranscript(caption, transcriptResult.text);
+  }
   if (combinedText.length < MIN_PASTED_TEXT_LENGTH) {
     return c.json(
       buildEmptyTranscriptResult(
@@ -979,7 +986,15 @@ app.get('/api/import/reel/jobs/:jobId', async (c) => {
     );
   }
 
-  const combinedText = mergeCaptionAndTranscript(caption, pollResult.text ?? '');
+  let combinedText = mergeCaptionAndTranscript(caption, pollResult.text ?? '');
+  if (combinedText.length < MIN_PASTED_TEXT_LENGTH && !caption) {
+    // Silent/music-only reel: fall back to metadata caption once.
+    const fallbackCaption = await defaultTranscriptProvider.fetchMetadataCaption(
+      normalized.normalizedUrl,
+      supadataApiKey
+    );
+    combinedText = mergeCaptionAndTranscript(fallbackCaption, pollResult.text ?? '');
+  }
   if (combinedText.length < MIN_PASTED_TEXT_LENGTH) {
     return c.json(
       buildEmptyTranscriptResult(platform, sourceLabel, normalized.normalizedUrl),

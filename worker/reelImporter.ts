@@ -31,9 +31,9 @@ const MAX_BASE64_LENGTH = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
 const MAX_RAW_BASE64_CHARS = MAX_BASE64_LENGTH + 65_536;
 const REEL_JOB_TOKEN_TTL_SECONDS = 15 * 60;
 const SUPADATA_BASE_URL = 'https://api.supadata.ai/v1';
-const SUPADATA_START_TIMEOUT_MS = 12_000;
-const SUPADATA_METADATA_TIMEOUT_MS = 5_000;
-const SUPADATA_POLL_TIMEOUT_MS = 10_000;
+const SUPADATA_START_TIMEOUT_MS = 45_000;
+const SUPADATA_METADATA_TIMEOUT_MS = 15_000;
+const SUPADATA_POLL_TIMEOUT_MS = 20_000;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 
 const PLATFORM_ALLOWLIST: Record<string, { platform: ReelPlatform; sourceLabel: string }> = {
@@ -296,14 +296,22 @@ export function normalizeReelUrl(raw: string): NormalizedReelUrl | null {
     matched.platform === 'youtube' &&
     hostname !== 'youtu.be' &&
     normalizedPath.toLowerCase() === '/watch';
+  const isFacebookWatch =
+    matched.platform === 'facebook' &&
+    hostname !== 'fb.watch' &&
+    normalizedPath.toLowerCase() === '/watch';
+  const stripAllQueryParams =
+    matched.platform === 'instagram' ||
+    matched.platform === 'tiktok' ||
+    matched.platform === 'x';
 
   const cleanParams = new URLSearchParams();
-  if (isYoutubeWatch) {
+  if (isYoutubeWatch || isFacebookWatch) {
     const videoId = parsed.searchParams.get('v')?.trim();
     if (videoId) {
       cleanParams.set('v', videoId);
     }
-  } else {
+  } else if (!stripAllQueryParams) {
     for (const [key, value] of parsed.searchParams.entries()) {
       const lowerKey = key.toLowerCase();
       if (TRACKING_PARAMS.has(lowerKey) || lowerKey.startsWith('utm_')) {
@@ -505,8 +513,11 @@ export class SupadataTranscriptProvider implements TranscriptProvider {
         SUPADATA_START_TIMEOUT_MS,
         fetchImpl
       );
-    } catch {
-      throw new UpstreamError('Transcript service request timed out or failed.');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw new UpstreamError('Transcript service timed out after 45s. Try again or paste the caption.');
+      }
+      throw new UpstreamError('Unable to reach transcript service.');
     }
 
     if (response.status === 200) {
@@ -592,8 +603,11 @@ export class SupadataTranscriptProvider implements TranscriptProvider {
         SUPADATA_POLL_TIMEOUT_MS,
         fetchImpl
       );
-    } catch {
-      throw new UpstreamError('Transcript polling request timed out or failed.');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw new UpstreamError('Transcript polling timed out after 20s. Please retry.');
+      }
+      throw new UpstreamError('Unable to reach transcript polling service.');
     }
 
     if (response.status === 202) {

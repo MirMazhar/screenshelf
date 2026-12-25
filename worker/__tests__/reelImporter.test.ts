@@ -285,6 +285,16 @@ describe('normalizeReelUrl', () => {
   it('accepts allowlisted platforms and strips tracking params and fragments', () => {
     expect(
       normalizeReelUrl(
+        'https://www.instagram.com/reel/DhVn_ZeSiGC/?utm_source=ig_web_button_share_sheet&cnvx=MzRlODBiNWFlZA=='
+      )
+    ).toEqual({
+      normalizedUrl: 'https://www.instagram.com/reel/DhVn_ZeSiGC',
+      platform: 'instagram',
+      sourceLabel: 'Instagram reel',
+    });
+
+    expect(
+      normalizeReelUrl(
         'https://www.instagram.com/reel/ABC123/?igsh=xyz&utm_source=ig_web_copy_link#top'
       )
     ).toEqual({
@@ -687,8 +697,9 @@ describe('worker/index /api/import/* routes', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('handles sync 200 reel import and caches result in D1', async () => {
+  it('handles sync 200 reel import, skips metadata call, and caches result in D1', async () => {
     const mockDb = createMockD1();
+    let metadataCalls = 0;
     const fetchMock = makeEnrichmentFetch((url) => {
       if (url.startsWith('https://api.supadata.ai/v1/transcript?')) {
         return new Response(
@@ -697,6 +708,7 @@ describe('worker/index /api/import/* routes', () => {
         );
       }
       if (url.startsWith('https://api.supadata.ai/v1/metadata?')) {
+        metadataCalls += 1;
         return new Response(
           JSON.stringify({ title: 'Mind-bending films', description: 'Also check Interstellar' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -742,7 +754,58 @@ describe('worker/index /api/import/* routes', () => {
     expect(body.cached).toBe(false);
     expect(body.isMovieRelated).toBe(true);
     expect(body.movies.map((m) => m.imdbId)).toEqual(['tt1375666', 'tt0816692']);
+    expect(metadataCalls).toBe(0);
     expect(mockDb.reelCache.has('https://www.instagram.com/reel/SYNC123')).toBe(true);
+  });
+
+  it('falls back to metadata caption when transcript fails or is empty', async () => {
+    const mockDb = createMockD1();
+    let metadataCalls = 0;
+    const fetchMock = makeEnrichmentFetch((url) => {
+      if (url.startsWith('https://api.supadata.ai/v1/transcript?')) {
+        return new Response(JSON.stringify({ content: '' }), { status: 200 });
+      }
+      if (url.startsWith('https://api.supadata.ai/v1/metadata?')) {
+        metadataCalls += 1;
+        return new Response(
+          JSON.stringify({ title: 'Top pick', description: 'You must watch Inception tonight.' }),
+          { status: 200 }
+        );
+      }
+      return null;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const aiRun = vi.fn(async () => ({
+      response: JSON.stringify({
+        isMovieRelated: true,
+        reason: 'Recommends Inception.',
+        titles: [{ title: 'Inception', year: 2010 }],
+      }),
+    }));
+
+    const env: Bindings = {
+      DB: mockDb.db,
+      AUTH_SECRET: secret,
+      AI: { run: aiRun } as unknown as Ai,
+      SUPADATA_API_KEY: 'supa-test-key',
+    };
+    const { cookie } = await registerAndGetCookie(env);
+
+    const res = await app.request(
+      'https://screenshelf.example/api/import/reel',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ url: 'https://www.instagram.com/reel/SILENT123/' }),
+      },
+      env
+    );
+
+    expect(res.status).toBe(200);
+    expect(metadataCalls).toBe(1);
+    const body = (await res.json()) as ReelImportResult;
+    expect(body.movies.map((m) => m.imdbId)).toEqual(['tt1375666']);
   });
 
   it('handles async 202 reel job start and GET polling lifecycle', async () => {
@@ -811,7 +874,6 @@ describe('worker/index /api/import/* routes', () => {
       jobToken: expect.any(String),
       normalizedUrl: 'https://www.tiktok.com/@creator/video/123456',
       platform: 'tiktok',
-      caption: 'Must watch\nTop sci-fi pick',
     });
 
     const baseQuery = `token=${encodeURIComponent(pendingBody.jobToken)}&url=${encodeURIComponent(pendingBody.normalizedUrl)}&caption=${encodeURIComponent(pendingBody.caption ?? '')}`;
