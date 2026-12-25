@@ -4,6 +4,8 @@ import type {
   AuthUser,
   MovieDetails,
   MovieRecord,
+  ReelImportResponse,
+  ReelImportResult,
   SearchApiResponse,
   SearchCandidate,
   WatchlistMergeResponse,
@@ -227,5 +229,78 @@ export async function mergeCloudMoviesApi(movies: MovieRecord[]): Promise<Watchl
       body: JSON.stringify({ movies }),
     },
     'Could not sync your local watchlist with the cloud.'
+  );
+}
+
+export async function importReelUrlApi(
+  url: string,
+  signal?: AbortSignal
+): Promise<ReelImportResponse> {
+  return requestJson<ReelImportResponse>(
+    '/api/import/reel',
+    {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({ url }),
+    },
+    'Could not read this reel link right now.'
+  );
+}
+
+export async function pollReelJobApi(
+  jobId: string,
+  jobToken: string,
+  normalizedUrl: string,
+  caption?: string,
+  signal?: AbortSignal
+): Promise<ReelImportResponse> {
+  const params = new URLSearchParams();
+  params.set('token', jobToken);
+  params.set('url', normalizedUrl);
+  if (caption) {
+    params.set('caption', caption);
+  }
+
+  return requestJson<ReelImportResponse>(
+    `/api/import/reel/jobs/${encodeURIComponent(jobId)}?${params.toString()}`,
+    {
+      method: 'GET',
+      signal,
+    },
+    'Could not check reel progress right now.'
+  );
+}
+
+export async function importReelTextApi(
+  text: string,
+  sourceUrl?: string,
+  signal?: AbortSignal
+): Promise<ReelImportResult> {
+  const payload = sourceUrl ? { text, sourceUrl } : { text };
+  return requestJson<ReelImportResult>(
+    '/api/import/text',
+    {
+      method: 'POST',
+      signal,
+      body: JSON.stringify(payload),
+    },
+    'Could not analyze this text right now.'
+  );
+}
+
+export async function importReelImageApi(
+  imageBase64: string,
+  note?: string,
+  signal?: AbortSignal
+): Promise<ReelImportResult> {
+  const payload = note ? { imageBase64, note } : { imageBase64 };
+  return requestJson<ReelImportResult>(
+    '/api/import/image',
+    {
+      method: 'POST',
+      signal,
+      body: JSON.stringify(payload),
+    },
+    'Could not read this screenshot right now.'
   );
 }

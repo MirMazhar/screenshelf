@@ -107,3 +107,35 @@ export interface WatchlistMergeResponse {
   movies: MovieRecord[];
   addedCount: number;
 }
+
+export type ReelPlatform =
+  | 'instagram'
+  | 'youtube'
+  | 'tiktok'
+  | 'x'
+  | 'facebook'
+  | 'text'
+  | 'screenshot';
+
+export interface ReelImportResult {
+  status: 'completed';
+  isMovieRelated: boolean;
+  reason: string;
+  platform: ReelPlatform;
+  sourceUrl?: string;
+  sourceLabel: string;
+  movies: MovieDetails[];
+  cached: boolean;
+  warning?: string;
+}
+
+export interface ReelImportPending {
+  status: 'pending';
+  jobId: string;
+  jobToken: string;
+  normalizedUrl: string;
+  platform: ReelPlatform;
+  caption?: string;
+}
+
+export type ReelImportResponse = ReelImportResult | ReelImportPending;

@@ -6,7 +6,11 @@ import type {
   AuthMeResponse,
   AuthSuccessResponse,
   AuthUser,
+  MovieDetails,
   MovieRecord,
+  ReelImportPending,
+  ReelImportResult,
+  ReelPlatform,
   SearchApiResponse,
   WatchlistMergeResponse,
   WatchlistResponse,
@@ -41,10 +45,33 @@ import {
   upsertUserMovie,
 } from './watchlistRepo';
 
+import {
+  DAILY_IMPORT_LIMIT,
+  MAX_IMAGE_BYTES,
+  MAX_PASTED_TEXT_LENGTH,
+  MAX_PENDING_CAPTION_LENGTH,
+  MIN_PASTED_TEXT_LENGTH,
+  checkAndIncrementDailyQuota,
+  decodeAndValidateImageBase64,
+  defaultTranscriptProvider,
+  extractMoviesFromImage,
+  extractMoviesFromText,
+  getCachedReel,
+  isValidJobId,
+  normalizeReelUrl,
+  resolveExtractedTitles,
+  saveCachedReel,
+  signReelJobToken,
+  verifyReelJobToken,
+} from './reelImporter';
+import type { AiRunner, NormalizedReelUrl } from './reelImporter';
+
 export interface Bindings {
   ASSETS?: Fetcher;
   DB?: D1Database;
   AUTH_SECRET?: string;
+  AI?: Ai;
+  SUPADATA_API_KEY?: string;
 }
 
 const SEARCH_CACHE_MAX_AGE = 3600;
@@ -56,6 +83,9 @@ const MAX_PARAM_POSTER_LENGTH = 1000;
 const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const MAX_MOVIE_BODY_BYTES = 64 * 1024;
 const MAX_MERGE_BODY_BYTES = 1024 * 1024;
+const MAX_IMPORT_TEXT_BODY_BYTES = 64 * 1024;
+const MAX_IMPORT_IMAGE_BODY_BYTES = 2_500_000;
+const MAX_IMAGE_NOTE_LENGTH = 500;
 
 const textEncoder = new TextEncoder();
 
@@ -150,11 +180,107 @@ function parseOptionalPoster(raw: string | undefined): string | null {
 
 function jsonError(
   c: Context<{ Bindings: Bindings }>,
-  status: 400 | 401 | 404 | 409 | 500 | 502 | 503,
+  status: 400 | 401 | 404 | 409 | 429 | 500 | 502 | 503,
   error: string
 ): Response {
   const body: ApiErrorResponse = { error };
   return c.json(body, status);
+}
+
+function toAiRunner(ai: Ai): AiRunner {
+  return {
+    run: (model: string, input: Record<string, unknown>) =>
+      ai.run(model as Parameters<Ai['run']>[0], input as never),
+  };
+}
+
+function mergeCaptionAndTranscript(caption: string, transcript: string): string {
+  const parts: string[] = [];
+  if (caption.trim()) {
+    parts.push(`Caption:\n${caption.trim()}`);
+  }
+  if (transcript.trim()) {
+    parts.push(`Transcript:\n${transcript.trim()}`);
+  }
+  return parts.join('\n\n').slice(0, MAX_PASTED_TEXT_LENGTH);
+}
+
+function buildEmptyTranscriptResult(
+  platform: ReelPlatform,
+  sourceLabel: string,
+  sourceUrl?: string
+): ReelImportResult {
+  const result: ReelImportResult = {
+    status: 'completed',
+    isMovieRelated: false,
+    reason: 'No speech or caption text was found for this link.',
+    platform,
+    sourceLabel,
+    movies: [],
+    cached: false,
+    warning: 'Try pasting the caption text or uploading a screenshot instead.',
+  };
+  if (sourceUrl) {
+    result.sourceUrl = sourceUrl;
+  }
+  return result;
+}
+
+async function runTextExtractionAndResolve(
+  ai: AiRunner,
+  text: string,
+  meta: {
+    platform: ReelPlatform;
+    sourceLabel: string;
+    sourceUrl?: string;
+    warning?: string;
+  }
+): Promise<ReelImportResult> {
+  const extraction = await extractMoviesFromText(ai, text);
+  let movies: MovieDetails[] = [];
+  if (extraction.isMovieRelated && extraction.titles.length > 0) {
+    movies = await resolveExtractedTitles(extraction.titles);
+  }
+  const result: ReelImportResult = {
+    status: 'completed',
+    isMovieRelated: extraction.isMovieRelated,
+    reason: extraction.reason,
+    platform: meta.platform,
+    sourceLabel: meta.sourceLabel,
+    movies,
+    cached: false,
+  };
+  if (meta.sourceUrl) {
+    result.sourceUrl = meta.sourceUrl;
+  }
+  if (meta.warning) {
+    result.warning = meta.warning;
+  }
+  return result;
+}
+
+async function saveReelCacheBestEffort(
+  c: Context<{ Bindings: Bindings }>,
+  db: D1Database,
+  urlKey: string,
+  result: ReelImportResult
+): Promise<void> {
+  try {
+    await saveCachedReel(db, {
+      urlKey,
+      platform: result.platform,
+      isMovieRelated: result.isMovieRelated,
+      reason: result.reason,
+      movies: result.movies,
+    });
+  } catch (error) {
+    logEvent({
+      level: 'warn',
+      event: 'reel_cache_save_failed',
+      path: c.req.path,
+      message: error instanceof Error ? error.message : 'Reel cache save failed',
+    });
+  }
 }
 
 function isHttpsRequest(c: Context<{ Bindings: Bindings }>): boolean {
@@ -223,7 +349,9 @@ async function resolveSessionUser(
 
 async function requireCloudAuth(
   c: Context<{ Bindings: Bindings }>
-): Promise<{ ok: true; db: D1Database; user: AuthUser } | { ok: false; response: Response }> {
+): Promise<
+  { ok: true; db: D1Database; secret: string; user: AuthUser } | { ok: false; response: Response }
+> {
   const db = c.env.DB;
   const secret = c.env.AUTH_SECRET;
   if (!db || !secret) {
@@ -233,7 +361,7 @@ async function requireCloudAuth(
   if (!user) {
     return { ok: false, response: jsonError(c, 401, 'Authentication required.') };
   }
-  return { ok: true, db, user };
+  return { ok: true, db, secret, user };
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -294,6 +422,8 @@ app.use('/api/movie/:imdbId', publicCorsMiddleware);
 app.use('/api/auth/*', noStoreMiddleware);
 app.use('/api/watchlist', noStoreMiddleware);
 app.use('/api/watchlist/*', noStoreMiddleware);
+app.use('/api/import', noStoreMiddleware);
+app.use('/api/import/*', noStoreMiddleware);
 
 app.onError((error, c) => {
   logEvent({
@@ -615,6 +745,402 @@ app.post('/api/watchlist/merge', async (c) => {
   const result = await mergeUserMovies(auth.db, auth.user.id, sanitizedMovies);
   const body: WatchlistMergeResponse = result;
   return c.json(body, 200);
+});
+
+app.post('/api/import/reel', async (c) => {
+  const auth = await requireCloudAuth(c);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readBoundedJson(c, MAX_AUTH_BODY_BYTES);
+  if (!parsed.ok) {
+    return jsonError(c, 400, parsed.error);
+  }
+  if (typeof parsed.data !== 'object' || parsed.data === null) {
+    return jsonError(c, 400, 'Invalid import payload.');
+  }
+
+  const rawUrl = (parsed.data as Record<string, unknown>).url;
+  const normalized = typeof rawUrl === 'string' ? normalizeReelUrl(rawUrl) : null;
+  if (!normalized) {
+    return jsonError(
+      c,
+      400,
+      'Please enter a valid HTTPS link from Instagram, YouTube, TikTok, X, or Facebook.'
+    );
+  }
+
+  const cached = await getCachedReel(auth.db, normalized.normalizedUrl);
+  if (cached) {
+    return c.json(cached, 200);
+  }
+
+  const supadataApiKey = c.env.SUPADATA_API_KEY?.trim();
+  const ai = c.env.AI;
+  if (!supadataApiKey || !ai) {
+    return jsonError(c, 503, 'Reel import is not configured.');
+  }
+
+  const quota = await checkAndIncrementDailyQuota(auth.db, auth.user.id, DAILY_IMPORT_LIMIT);
+  if (!quota.allowed) {
+    return jsonError(
+      c,
+      429,
+      `Daily import limit reached (${DAILY_IMPORT_LIMIT} imports per day). Try again tomorrow.`
+    );
+  }
+
+  const [transcriptOutcome, captionOutcome] = await Promise.allSettled([
+    defaultTranscriptProvider.startTranscript(normalized.normalizedUrl, supadataApiKey),
+    defaultTranscriptProvider.fetchMetadataCaption(normalized.normalizedUrl, supadataApiKey),
+  ]);
+
+  const caption = captionOutcome.status === 'fulfilled' ? captionOutcome.value : '';
+  const aiRunner = toAiRunner(ai);
+
+  if (transcriptOutcome.status === 'rejected') {
+    const err = transcriptOutcome.reason;
+    if (caption.trim().length >= MIN_PASTED_TEXT_LENGTH) {
+      try {
+        const result = await runTextExtractionAndResolve(aiRunner, caption, {
+          platform: normalized.platform,
+          sourceLabel: normalized.sourceLabel,
+          sourceUrl: normalized.normalizedUrl,
+          warning: 'Transcript was unavailable; analyzed the post caption instead.',
+        });
+        await saveReelCacheBestEffort(c, auth.db, normalized.normalizedUrl, result);
+        return c.json(result, 200);
+      } catch (aiError) {
+        logEvent({
+          level: 'error',
+          event: 'reel_import_caption_ai_failed',
+          path: c.req.path,
+          message: aiError instanceof Error ? aiError.message : 'AI extraction failed',
+        });
+        return jsonError(c, 502, 'Could not analyze this reel. Try pasting the caption or uploading a screenshot.');
+      }
+    }
+    const safeMessage =
+      err instanceof UpstreamError
+        ? err.message
+        : 'Could not transcribe this reel. Try pasting the caption or uploading a screenshot.';
+    logEvent({
+      level: 'error',
+      event: 'reel_import_transcript_failed',
+      path: c.req.path,
+      message: safeMessage,
+    });
+    return jsonError(c, 502, safeMessage);
+  }
+
+  const transcriptResult = transcriptOutcome.value;
+  if (transcriptResult.status === 'pending') {
+    const trimmedCaption = caption.trim().slice(0, MAX_PENDING_CAPTION_LENGTH);
+    const jobToken = await signReelJobToken(
+      {
+        userId: auth.user.id,
+        jobId: transcriptResult.jobId,
+        normalizedUrl: normalized.normalizedUrl,
+        caption: trimmedCaption,
+      },
+      auth.secret
+    );
+    const pending: ReelImportPending = {
+      status: 'pending',
+      jobId: transcriptResult.jobId,
+      jobToken,
+      normalizedUrl: normalized.normalizedUrl,
+      platform: normalized.platform,
+    };
+    if (trimmedCaption) {
+      pending.caption = trimmedCaption;
+    }
+    return c.json(pending, 202);
+  }
+
+  const combinedText = mergeCaptionAndTranscript(caption, transcriptResult.text);
+  if (combinedText.length < MIN_PASTED_TEXT_LENGTH) {
+    return c.json(
+      buildEmptyTranscriptResult(
+        normalized.platform,
+        normalized.sourceLabel,
+        normalized.normalizedUrl
+      ),
+      200
+    );
+  }
+
+  try {
+    const result = await runTextExtractionAndResolve(aiRunner, combinedText, {
+      platform: normalized.platform,
+      sourceLabel: normalized.sourceLabel,
+      sourceUrl: normalized.normalizedUrl,
+    });
+    await saveReelCacheBestEffort(c, auth.db, normalized.normalizedUrl, result);
+    return c.json(result, 200);
+  } catch (error) {
+    logEvent({
+      level: 'error',
+      event: 'reel_import_ai_failed',
+      path: c.req.path,
+      message: error instanceof Error ? error.message : 'AI extraction failed',
+    });
+    return jsonError(c, 502, 'Could not analyze this reel. Try pasting the caption or uploading a screenshot.');
+  }
+});
+
+app.get('/api/import/reel/jobs/:jobId', async (c) => {
+  const auth = await requireCloudAuth(c);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const jobId = c.req.param('jobId').trim();
+  if (!isValidJobId(jobId)) {
+    return jsonError(c, 400, 'Invalid job identifier.');
+  }
+
+  const rawUrl = c.req.query('url')?.trim() ?? '';
+  const normalized: NormalizedReelUrl | null = rawUrl ? normalizeReelUrl(rawUrl) : null;
+  if (!normalized) {
+    return jsonError(c, 400, 'Invalid source URL.');
+  }
+
+  const rawCaption = c.req.query('caption') ?? '';
+  const caption = rawCaption.trim().slice(0, MAX_PENDING_CAPTION_LENGTH);
+  const jobToken = c.req.query('token')?.trim() ?? '';
+
+  const tokenValid = await verifyReelJobToken(
+    jobToken,
+    {
+      userId: auth.user.id,
+      jobId,
+      normalizedUrl: normalized.normalizedUrl,
+      caption,
+    },
+    auth.secret
+  );
+  if (!tokenValid) {
+    return jsonError(c, 400, 'Invalid or expired import job token.');
+  }
+
+  const cached = await getCachedReel(auth.db, normalized.normalizedUrl);
+  if (cached) {
+    return c.json(cached, 200);
+  }
+
+  const supadataApiKey = c.env.SUPADATA_API_KEY?.trim();
+  const ai = c.env.AI;
+  if (!supadataApiKey || !ai) {
+    return jsonError(c, 503, 'Reel import is not configured.');
+  }
+
+  let pollResult;
+  try {
+    pollResult = await defaultTranscriptProvider.pollTranscript(jobId, supadataApiKey);
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      return jsonError(c, 400, error.message);
+    }
+    const safeMessage =
+      error instanceof UpstreamError ? error.message : 'Unable to check transcription status.';
+    logEvent({
+      level: 'error',
+      event: 'reel_import_poll_failed',
+      path: c.req.path,
+      message: safeMessage,
+    });
+    return jsonError(c, 502, safeMessage);
+  }
+
+  const platform: ReelPlatform = normalized.platform;
+  const sourceLabel = normalized.sourceLabel;
+
+  if (pollResult.status === 'pending') {
+    const pending: ReelImportPending = {
+      status: 'pending',
+      jobId,
+      jobToken,
+      normalizedUrl: normalized.normalizedUrl,
+      platform,
+    };
+    if (caption) {
+      pending.caption = caption;
+    }
+    return c.json(pending, 202);
+  }
+
+  if (pollResult.status === 'failed') {
+    return jsonError(
+      c,
+      502,
+      'Could not transcribe this reel. Try pasting the caption or uploading a screenshot.'
+    );
+  }
+
+  const combinedText = mergeCaptionAndTranscript(caption, pollResult.text ?? '');
+  if (combinedText.length < MIN_PASTED_TEXT_LENGTH) {
+    return c.json(
+      buildEmptyTranscriptResult(platform, sourceLabel, normalized.normalizedUrl),
+      200
+    );
+  }
+
+  try {
+    const result = await runTextExtractionAndResolve(toAiRunner(ai), combinedText, {
+      platform,
+      sourceLabel,
+      sourceUrl: normalized.normalizedUrl,
+    });
+    await saveReelCacheBestEffort(c, auth.db, normalized.normalizedUrl, result);
+    return c.json(result, 200);
+  } catch (error) {
+    logEvent({
+      level: 'error',
+      event: 'reel_import_job_ai_failed',
+      path: c.req.path,
+      message: error instanceof Error ? error.message : 'AI extraction failed',
+    });
+    return jsonError(c, 502, 'Could not analyze this reel. Try pasting the caption or uploading a screenshot.');
+  }
+});
+
+app.post('/api/import/text', async (c) => {
+  const auth = await requireCloudAuth(c);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readBoundedJson(c, MAX_IMPORT_TEXT_BODY_BYTES);
+  if (!parsed.ok) {
+    return jsonError(c, 400, parsed.error);
+  }
+  if (typeof parsed.data !== 'object' || parsed.data === null) {
+    return jsonError(c, 400, 'Invalid import text payload.');
+  }
+
+  const payload = parsed.data as Record<string, unknown>;
+  const rawText = typeof payload.text === 'string' ? payload.text.trim() : '';
+  if (rawText.length < MIN_PASTED_TEXT_LENGTH) {
+    return jsonError(
+      c,
+      400,
+      `Please paste at least ${MIN_PASTED_TEXT_LENGTH} characters of text.`
+    );
+  }
+  if (rawText.length > MAX_PASTED_TEXT_LENGTH) {
+    return jsonError(
+      c,
+      400,
+      `Pasted text must be at most ${MAX_PASTED_TEXT_LENGTH} characters.`
+    );
+  }
+
+  const rawSourceUrl = typeof payload.sourceUrl === 'string' ? payload.sourceUrl.trim() : '';
+  const normalizedSource = rawSourceUrl ? normalizeReelUrl(rawSourceUrl) : null;
+
+  const ai = c.env.AI;
+  if (!ai) {
+    return jsonError(c, 503, 'Text import is not configured.');
+  }
+
+  const quota = await checkAndIncrementDailyQuota(auth.db, auth.user.id, DAILY_IMPORT_LIMIT);
+  if (!quota.allowed) {
+    return jsonError(
+      c,
+      429,
+      `Daily import limit reached (${DAILY_IMPORT_LIMIT} imports per day). Try again tomorrow.`
+    );
+  }
+
+  try {
+    const result = await runTextExtractionAndResolve(toAiRunner(ai), rawText, {
+      platform: normalizedSource?.platform ?? 'text',
+      sourceLabel: normalizedSource?.sourceLabel ?? 'Pasted text',
+      sourceUrl: normalizedSource?.normalizedUrl,
+    });
+    return c.json(result, 200);
+  } catch (error) {
+    logEvent({
+      level: 'error',
+      event: 'text_import_ai_failed',
+      path: c.req.path,
+      message: error instanceof Error ? error.message : 'AI extraction failed',
+    });
+    return jsonError(c, 502, 'Could not analyze the pasted text. Please try again.');
+  }
+});
+
+app.post('/api/import/image', async (c) => {
+  const auth = await requireCloudAuth(c);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readBoundedJson(c, MAX_IMPORT_IMAGE_BODY_BYTES);
+  if (!parsed.ok) {
+    return jsonError(c, 400, parsed.error);
+  }
+  if (typeof parsed.data !== 'object' || parsed.data === null) {
+    return jsonError(c, 400, 'Invalid screenshot import payload.');
+  }
+
+  const payload = parsed.data as Record<string, unknown>;
+  const rawImage = typeof payload.imageBase64 === 'string' ? payload.imageBase64 : '';
+  const imageBytes = decodeAndValidateImageBase64(rawImage);
+  if (!imageBytes) {
+    return jsonError(
+      c,
+      400,
+      `Please upload a valid JPEG, PNG, or WebP screenshot (max ${(MAX_IMAGE_BYTES / 1_000_000).toFixed(1)} MB).`
+    );
+  }
+
+  const note =
+    typeof payload.note === 'string'
+      ? payload.note.trim().slice(0, MAX_IMAGE_NOTE_LENGTH) || undefined
+      : undefined;
+
+  const ai = c.env.AI;
+  if (!ai) {
+    return jsonError(c, 503, 'Screenshot import is not configured.');
+  }
+
+  const quota = await checkAndIncrementDailyQuota(auth.db, auth.user.id, DAILY_IMPORT_LIMIT);
+  if (!quota.allowed) {
+    return jsonError(
+      c,
+      429,
+      `Daily import limit reached (${DAILY_IMPORT_LIMIT} imports per day). Try again tomorrow.`
+    );
+  }
+
+  try {
+    const extraction = await extractMoviesFromImage(toAiRunner(ai), imageBytes, note);
+    let movies: MovieDetails[] = [];
+    if (extraction.isMovieRelated && extraction.titles.length > 0) {
+      movies = await resolveExtractedTitles(extraction.titles);
+    }
+    const result: ReelImportResult = {
+      status: 'completed',
+      isMovieRelated: extraction.isMovieRelated,
+      reason: extraction.reason,
+      platform: 'screenshot',
+      sourceLabel: 'Screenshot',
+      movies,
+      cached: false,
+    };
+    return c.json(result, 200);
+  } catch (error) {
+    logEvent({
+      level: 'error',
+      event: 'image_import_ai_failed',
+      path: c.req.path,
+      message: error instanceof Error ? error.message : 'Vision extraction failed',
+    });
+    return jsonError(c, 502, 'Could not analyze the screenshot. Please try again.');
+  }
 });
 
 app.notFound(async (c) => {

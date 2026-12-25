@@ -1,6 +1,7 @@
-import { Check, Loader2, Plus, Search, X } from 'lucide-react';
+import { Check, Link2, Loader2, Plus, Search, X } from 'lucide-react';
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import type { MovieDetails, MovieRecord, SearchCandidate } from '../../shared/types.ts';
+import { extractSocialVideoUrl } from '../hooks/usePwa.ts';
 import { fetchMovieDetailsApi, searchMoviesApi } from '../lib/api.ts';
 import { findDuplicate } from '../lib/storage.ts';
 import { PosterImage } from './PosterImage.tsx';
@@ -10,6 +11,7 @@ interface QuickAddBarProps {
   onAddMovie: (details: MovieDetails, candidate: SearchCandidate) => void;
   onOpenExisting: (movieId: string) => void;
   onOpenManualAdd: (seedTitle: string) => void;
+  onOpenReelImport?: (seedUrl?: string) => void;
   externalQuery?: string | null;
   onExternalQueryConsumed?: () => void;
 }
@@ -22,6 +24,7 @@ export function QuickAddBar({
   onAddMovie,
   onOpenExisting,
   onOpenManualAdd,
+  onOpenReelImport,
   externalQuery,
   onExternalQueryConsumed,
 }: QuickAddBarProps) {
@@ -214,6 +217,28 @@ export function QuickAddBar({
     [movies, onAddMovie, onOpenExisting]
   );
 
+  const interceptReelUrl = useCallback(
+    (rawText: string): boolean => {
+      if (!onOpenReelImport) return false;
+      const detected = extractSocialVideoUrl(rawText);
+      if (!detected) return false;
+
+      searchAbortRef.current?.abort();
+      detailsAbortRef.current?.abort();
+      skipDebounceForQueryRef.current = null;
+      setQuery('');
+      setResults([]);
+      setHasSearched(false);
+      setError(null);
+      setActiveIndex(-1);
+      setAddingId(null);
+      setIsOpen(false);
+      onOpenReelImport(detected);
+      return true;
+    },
+    [onOpenReelImport]
+  );
+
   const handleClear = () => {
     searchAbortRef.current?.abort();
     detailsAbortRef.current?.abort();
@@ -298,11 +323,21 @@ export function QuickAddBar({
           className="search-input"
           value={query}
           onChange={(event) => {
-            setQuery(event.target.value);
-            if (event.target.value.trim()) {
+            const nextValue = event.target.value;
+            if (interceptReelUrl(nextValue)) {
+              return;
+            }
+            setQuery(nextValue);
+            if (nextValue.trim()) {
               setIsOpen(true);
             } else {
               setIsOpen(false);
+            }
+          }}
+          onPaste={(event) => {
+            const pasted = event.clipboardData.getData('text');
+            if (interceptReelUrl(pasted)) {
+              event.preventDefault();
             }
           }}
           onFocus={() => {
@@ -335,6 +370,18 @@ export function QuickAddBar({
           <kbd className="search-kbd" aria-hidden="true">
             /
           </kbd>
+        )}
+
+        {onOpenReelImport && (
+          <button
+            type="button"
+            className="search-reel-btn"
+            onClick={() => onOpenReelImport()}
+            title="Import from Instagram / Reel link"
+            aria-label="Import from reel link"
+          >
+            <Link2 size={16} aria-hidden="true" />
+          </button>
         )}
       </div>
 

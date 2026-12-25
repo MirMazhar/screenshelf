@@ -16,7 +16,8 @@ import { MoodFilterBar, type SortMode, type WatchFilter } from './components/Moo
 import { MovieDetailModal } from './components/MovieDetailModal.tsx';
 import { MovieShelf } from './components/MovieShelf.tsx';
 import { QuickAddBar } from './components/QuickAddBar.tsx';
-import { readSharedQueryFromUrl, usePwa } from './hooks/usePwa.ts';
+import { ReelImportModal } from './components/ReelImportModal.tsx';
+import { readSharedPayloadFromUrl, usePwa } from './hooks/usePwa.ts';
 import {
   ApiError,
   deleteCloudMovieApi,
@@ -65,11 +66,16 @@ export function App() {
   const [cloudEnabled, setCloudEnabled] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [reelImportOpen, setReelImportOpen] = useState(false);
+  const [reelSeedUrl, setReelSeedUrl] = useState('');
+  const [pendingReelAfterAuth, setPendingReelAfterAuth] = useState<{ seedUrl: string } | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(0);
   const moviesRef = useRef(movies);
   const userRef = useRef(user);
+  const cloudEnabledRef = useRef(cloudEnabled);
+  const pendingReelAfterAuthRef = useRef(pendingReelAfterAuth);
   const lastSyncAtRef = useRef(0);
   const syncInFlightRef = useRef(false);
 
@@ -80,6 +86,14 @@ export function App() {
   useEffect(() => {
     userRef.current = user;
   }, [user]);
+
+  useEffect(() => {
+    cloudEnabledRef.current = cloudEnabled;
+  }, [cloudEnabled]);
+
+  useEffect(() => {
+    pendingReelAfterAuthRef.current = pendingReelAfterAuth;
+  }, [pendingReelAfterAuth]);
 
   const showToast = useCallback((message: string, isError = false) => {
     if (toastTimerRef.current !== null) {
@@ -122,11 +136,21 @@ export function App() {
 
   // Consume Web Share Target query params once on mount
   useEffect(() => {
-    const shared = readSharedQueryFromUrl();
-    if (shared) {
-      setExternalSearchQuery(shared);
+    const shared = readSharedPayloadFromUrl();
+    if (!shared) return;
+    if (shared.kind === 'reel-url') {
+      if (cloudEnabledRef.current && !userRef.current) {
+        setPendingReelAfterAuth({ seedUrl: shared.url });
+        showToast('Sign in to import movies from reels.');
+        setAuthOpen(true);
+      } else {
+        setReelSeedUrl(shared.url);
+        setReelImportOpen(true);
+      }
+      return;
     }
-  }, []);
+    setExternalSearchQuery(shared.query);
+  }, [showToast]);
 
   const handleCloudError = useCallback(
     (err: unknown, fallbackMessage?: string) => {
@@ -507,12 +531,126 @@ export function App() {
     setAuthOpen(true);
   }, []);
 
+  const handleOpenReelImport = useCallback(
+    (seedUrl?: string) => {
+      const normalizedSeed = seedUrl?.trim() ?? '';
+      if (cloudEnabled && !user) {
+        setPendingReelAfterAuth({ seedUrl: normalizedSeed });
+        showToast('Sign in to import movies from reels.');
+        setAuthOpen(true);
+        return;
+      }
+      setReelSeedUrl(normalizedSeed);
+      setReelImportOpen(true);
+    },
+    [cloudEnabled, showToast, user]
+  );
+
+  const handleCloseReelImport = useCallback(() => {
+    setReelImportOpen(false);
+    setReelSeedUrl('');
+  }, []);
+
+  const handleReelAuthRequired = useCallback(
+    (seedUrl?: string) => {
+      setReelImportOpen(false);
+      setPendingReelAfterAuth({ seedUrl: seedUrl ?? reelSeedUrl });
+      if (userRef.current) {
+        userRef.current = null;
+        setUser(null);
+      }
+      showToast('Sign in to import movies from reels.');
+      setAuthOpen(true);
+    },
+    [reelSeedUrl, showToast]
+  );
+
+  const handleBulkAddMovies = useCallback(
+    (detailsList: MovieDetails[], sourceLabel: string): number => {
+      if (detailsList.length === 0) return 0;
+
+      const existing = moviesRef.current;
+      const newRecords: MovieRecord[] = [];
+      const seenPool: MovieRecord[] = [...existing];
+      const nowIso = new Date().toISOString();
+      const note = sourceLabel.trim() || 'Reel import';
+
+      for (const details of detailsList) {
+        const duplicate = findDuplicate(seenPool, {
+          imdbId: details.imdbId,
+          title: details.title,
+          year: details.year,
+        });
+        if (duplicate) continue;
+
+        const genres: CanonicalGenre[] = details.genres.length > 0 ? details.genres : ['Other'];
+        const record: MovieRecord = {
+          id: createMovieId(),
+          imdbId: details.imdbId || undefined,
+          title: details.title,
+          year: details.year,
+          posterUrl: details.posterUrl ?? null,
+          synopsis: details.synopsis,
+          genres,
+          moods: details.moods.length > 0 ? details.moods : deriveMoods(genres),
+          runtimeMinutes: details.runtimeMinutes,
+          director: details.director,
+          cast: details.cast || undefined,
+          sourceNote: note,
+          wikipediaUrl: details.wikipediaUrl,
+          watched: false,
+          addedAt: nowIso,
+        };
+        newRecords.push(record);
+        seenPool.push(record);
+      }
+
+      if (newRecords.length === 0) {
+        showToast('All detected titles are already saved.');
+        return 0;
+      }
+
+      const nextMovies = [...newRecords, ...existing];
+      moviesRef.current = nextMovies;
+      setMovies(nextMovies);
+      saveMovies(nextMovies);
+      setWatchFilter('to-watch');
+
+      const count = newRecords.length;
+      showToast(
+        `Added ${count} ${count === 1 ? 'movie' : 'movies'} from ${note}.`
+      );
+
+      if (userRef.current) {
+        void mergeCloudMoviesApi(newRecords)
+          .then(({ movies: syncedMovies }) => {
+            if (!userRef.current) return;
+            moviesRef.current = syncedMovies;
+            setMovies(syncedMovies);
+            saveMovies(syncedMovies);
+            lastSyncAtRef.current = Date.now();
+          })
+          .catch((err) => {
+            handleCloudError(err, 'Saved locally, but cloud sync failed.');
+          });
+      }
+
+      return count;
+    },
+    [handleCloudError, showToast]
+  );
+
   const handleCloseAuth = useCallback(() => {
     setAuthOpen(false);
+    setPendingReelAfterAuth(null);
   }, []);
 
   const handleAuthSuccess = useCallback(
     async (authenticatedUser: AuthUser) => {
+      const pendingReel = pendingReelAfterAuthRef.current;
+      pendingReelAfterAuthRef.current = null;
+      setPendingReelAfterAuth(null);
+
       setAuthOpen(false);
       userRef.current = authenticatedUser;
       setUser(authenticatedUser);
@@ -539,6 +677,11 @@ export function App() {
           saveMovies(cloudMovies);
           lastSyncAtRef.current = Date.now();
           showToast(`Signed in as @${authenticatedUser.username}.`);
+        }
+
+        if (pendingReel !== null) {
+          setReelSeedUrl(pendingReel.seedUrl);
+          setReelImportOpen(true);
         }
       } catch (err) {
         handleCloudError(
@@ -652,6 +795,7 @@ export function App() {
             onAddMovie={handleAddFromSearch}
             onOpenExisting={setActiveMovieId}
             onOpenManualAdd={handleOpenManualAdd}
+            onOpenReelImport={handleOpenReelImport}
             externalQuery={externalSearchQuery}
             onExternalQueryConsumed={handleExternalQueryConsumed}
           />
@@ -724,6 +868,15 @@ export function App() {
         isOpen={authOpen}
         onClose={handleCloseAuth}
         onAuthenticated={(authenticatedUser) => void handleAuthSuccess(authenticatedUser)}
+      />
+
+      <ReelImportModal
+        isOpen={reelImportOpen}
+        seedUrl={reelSeedUrl}
+        onClose={handleCloseReelImport}
+        movies={movies}
+        onBulkAdd={handleBulkAddMovies}
+        onAuthRequired={handleReelAuthRequired}
       />
 
       <div className="toast-region" aria-live="polite" aria-atomic="true">

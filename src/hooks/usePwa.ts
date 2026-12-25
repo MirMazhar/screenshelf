@@ -117,30 +117,73 @@ export function usePwa(onUpdateToast?: (message: string) => void) {
   };
 }
 
+const SOCIAL_VIDEO_HOSTS = new Set([
+  'instagram.com',
+  'www.instagram.com',
+  'm.instagram.com',
+  'instagr.am',
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'youtu.be',
+  'tiktok.com',
+  'www.tiktok.com',
+  'vm.tiktok.com',
+  'vt.tiktok.com',
+  'x.com',
+  'www.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'facebook.com',
+  'www.facebook.com',
+  'fb.watch',
+]);
+
+const SOCIAL_URL_TOKEN_PATTERN =
+  /(?:https?:\/\/|www\.)[^\s<>"{}|\\^`]+|\b(?:instagram\.com|instagr\.am|youtube\.com|youtu\.be|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|x\.com|twitter\.com|facebook\.com|fb\.watch)\/[^\s<>"{}|\\^`]+/gi;
+
+function isSupportedSocialHost(hostname: string): boolean {
+  return SOCIAL_VIDEO_HOSTS.has(hostname.toLowerCase());
+}
+
 /**
- * Extracts a likely movie title from Web Share Target URL query params
- * (`?shared_title=...&shared_text=...&shared_url=...`) and cleans the URL bar.
+ * Extracts the first supported social video URL from freeform text or pasted input.
+ * Supports `https://` links as well as scheme-less `www.` or bare domain links.
  */
-export function readSharedQueryFromUrl(): string | null {
-  if (typeof window === 'undefined') return null;
+export function extractSocialVideoUrl(text: string): string | null {
+  if (!text) return null;
 
-  const params = new URLSearchParams(window.location.search);
-  const sharedTitle = params.get('shared_title') ?? '';
-  const sharedText = params.get('shared_text') ?? '';
-  const sharedUrl = params.get('shared_url') ?? '';
+  SOCIAL_URL_TOKEN_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SOCIAL_URL_TOKEN_PATTERN.exec(text)) !== null) {
+    const rawCandidate = match[0].replace(/[.,)!?;:'"\]}]+$/g, '');
+    if (!rawCandidate) continue;
 
-  if (!sharedTitle && !sharedText && !sharedUrl) {
-    return null;
+    const withScheme = /^https?:\/\//i.test(rawCandidate)
+      ? rawCandidate
+      : `https://${rawCandidate}`;
+
+    try {
+      const parsed = new URL(withScheme);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+      if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') continue;
+      if (!isSupportedSocialHost(parsed.hostname)) continue;
+      const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
+      if (normalizedPath.length < 2) continue;
+      return parsed.toString();
+    } catch {
+      continue;
+    }
   }
 
-  // Clear share params immediately so refreshing doesn't re-trigger search.
-  params.delete('shared_title');
-  params.delete('shared_text');
-  params.delete('shared_url');
-  const nextQuery = params.toString();
-  const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
-  window.history.replaceState({}, '', nextUrl);
+  return null;
+}
 
+export type SharedPayload =
+  | { kind: 'reel-url'; url: string }
+  | { kind: 'search'; query: string };
+
+function cleanSharedSearchQuery(sharedTitle: string, sharedText: string): string | null {
   const candidate = [sharedTitle, sharedText]
     .map((part) =>
       part
@@ -161,4 +204,50 @@ export function readSharedQueryFromUrl(): string | null {
     .trim();
 
   return (cleaned || candidate).slice(0, 80);
+}
+
+/**
+ * Extracts either a social reel URL or a likely movie search query from Web Share Target
+ * query params (`?shared_title=...&shared_text=...&shared_url=...`) and cleans the URL bar.
+ */
+export function readSharedPayloadFromUrl(): SharedPayload | null {
+  if (typeof window === 'undefined') return null;
+
+  const params = new URLSearchParams(window.location.search);
+  const sharedTitle = params.get('shared_title') ?? '';
+  const sharedText = params.get('shared_text') ?? '';
+  const sharedUrl = params.get('shared_url') ?? '';
+
+  if (!sharedTitle && !sharedText && !sharedUrl) {
+    return null;
+  }
+
+  // Clear share params immediately so refreshing doesn't re-trigger import/search.
+  params.delete('shared_title');
+  params.delete('shared_text');
+  params.delete('shared_url');
+  const nextQuery = params.toString();
+  const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+  window.history.replaceState({}, '', nextUrl);
+
+  const reelUrl =
+    extractSocialVideoUrl(sharedUrl) ??
+    extractSocialVideoUrl(sharedText) ??
+    extractSocialVideoUrl(sharedTitle);
+
+  if (reelUrl) {
+    return { kind: 'reel-url', url: reelUrl };
+  }
+
+  const query = cleanSharedSearchQuery(sharedTitle, sharedText);
+  return query ? { kind: 'search', query } : null;
+}
+
+/**
+ * Extracts a likely movie title from Web Share Target URL query params
+ * (`?shared_title=...&shared_text=...&shared_url=...`) and cleans the URL bar.
+ */
+export function readSharedQueryFromUrl(): string | null {
+  const payload = readSharedPayloadFromUrl();
+  return payload && payload.kind === 'search' ? payload.query : null;
 }

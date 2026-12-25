@@ -22,6 +22,7 @@ Good movie and series recommendations pop up everywhere — a reel, a friend's t
 
 - **Zero API keys required** — searches IMDb's public autocomplete CDN and enriches metadata via Wikidata SPARQL + Wikipedia REST.
 - **Genre & Mood shelf** — groups your list cleanly **By Genre** (no duplicates) and maps titles to 5 practical moods: `Feel-Good`, `Mind-Bender`, `Edge of Seat`, `Deep & Moving`, and `Late-Night`.
+- **Import from Instagram Reels, Shorts & TikTok** — paste a social video link (or share directly from Instagram on Android) to fetch the transcript via **Supadata**, check if it's movie/series-related with **Cloudflare Workers AI** (`Llama 3.3 70B`), extract up to 10 titles, enrich them automatically, and add them with one tap (or **Auto-add**). Includes **Paste Text** and **Screenshot OCR** (`Llama 3.2 11B Vision`) fallbacks for silent or private reels, plus a 30-day D1 cache so popular reels cost zero repeat credits.
 - **Pick for Me** — indecisive? Tap one button to pick a random unwatched title from your active mood or genre filter.
 - **Context notes** — jot down *"Where I heard about it"* (e.g., `Instagram reel`, `Ali recommended`) right inside the detail drawer.
 - **Smart search hygiene** — `350 ms` debounce, 2-character minimum, `AbortController` race-condition cancellation, and Cloudflare edge caching (`1 h` search / `24 h` details).
@@ -36,7 +37,9 @@ Good movie and series recommendations pop up everywhere — a reel, a friend's t
 flowchart LR
   User["Browser / Installed PWA"] -->|"350ms debounced search"| Worker["Cloudflare Worker (Hono)"]
   Worker --> Cache["Edge Cache (1h / 24h)"]
-  Worker -->|"Auth & Sync (HttpOnly cookie)"| D1["Cloudflare D1 (SQLite)"]
+  Worker -->|"Auth, Sync & Reel Cache"| D1["Cloudflare D1 (SQLite)"]
+  Worker -->|"Reel Transcript (200/202)"| Supadata["Supadata API"]
+  Worker -->|"Movie Gate & Vision OCR"| AI["Workers AI (Llama 3.3 / 3.2)"]
   Worker -->|"Search & Posters"| IMDb["IMDb Suggestion CDN"]
   Worker -->|"Genres, Runtime, Director"| Wikidata["Wikidata SPARQL"]
   Worker -->|"Synopsis & Fallback"| Wiki["Wikipedia REST API"]
@@ -64,7 +67,8 @@ Cloudflare Workers Free Tier allows **100,000 requests/day**, and Cloudflare D1 
 npx wrangler login
 npx wrangler d1 create screenshelf-db        # copy the database_id into wrangler.jsonc
 npx wrangler d1 migrations apply screenshelf-db --remote
-npx wrangler secret put AUTH_SECRET          # enter a random 32+ byte secret
+npx wrangler secret put AUTH_SECRET          # random 32+ byte secret for cookie signing
+npx wrangler secret put SUPADATA_API_KEY     # optional: free key from supadata.ai for Reel URL import
 npm run deploy
 ```
 
@@ -76,7 +80,7 @@ Wrangler publishes both the Hono API (`/api/*`) and the static PWA bundle (`dist
 
 - **Zero upstream API keys in code** — all movie metadata sources are public, keyless endpoints.
 - **Hardened auth** — passwords hashed with Web Crypto PBKDF2-SHA256 (`100,000` iterations + random 16-byte salt), constant-time verification, dummy hash check on unknown usernames, HMAC-SHA256 signed `HttpOnly` / `SameSite=Lax` / `Secure` cookies, and `Cache-Control: no-store` on all auth & watchlist routes.
-- **Input & SQL safety** — D1 queries use strict parameterized `.bind(...)` statements; IMDb IDs are validated (`^tt\d{5,10}$`) before SPARQL queries; Wikipedia fallback slugs reject traversal and external hosts.
+- **Input & SQL safety** — D1 queries use strict parameterized `.bind(...)` statements; IMDb IDs are validated (`^tt\d{5,10}$`) before SPARQL queries; Reel URLs are restricted to an exact `https:` social-platform allowlist; async reel poll jobs use HMAC-signed tokens to prevent cache poisoning; daily import quota (`20/day/user`) protects your free AI/Supadata limits.
 - **Safe URL handling** — external Wikipedia and poster links allow only `http:` / `https:` URLs, and imported JSON backups are strictly sanitized and size-capped (`5 MB`).
 
 ## Scripts
