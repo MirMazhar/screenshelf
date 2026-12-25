@@ -1,0 +1,86 @@
+export type CanonicalGenre =
+  | 'Action'
+  | 'Adventure'
+  | 'Animation'
+  | 'Biography'
+  | 'Comedy'
+  | 'Crime'
+  | 'Documentary'
+  | 'Drama'
+  | 'Family'
+  | 'Fantasy'
+  | 'History'
+  | 'Horror'
+  | 'Musical'
+  | 'Mystery'
+  | 'Romance'
+  | 'Sci-Fi'
+  | 'Thriller'
+  | 'War'
+  | 'Other';
+
+export type MoodId =
+  | 'feel-good'
+  | 'mind-bender'
+  | 'edge-of-seat'
+  | 'deep-moving'
+  | 'late-night';
+
+export interface MoodDefinition {
+  id: MoodId;
+  label: string;
+  cue: string;
+  genres: CanonicalGenre[];
+}
+
+export interface SearchCandidate {
+  imdbId: string; // e.g. "tt1375666" or "wiki:Some_Title" for Wikipedia fallback hits
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+  cast: string;
+  kind: 'movie' | 'tvMovie' | 'short' | 'series' | 'other';
+  source: 'imdb' | 'wikipedia';
+}
+
+export interface MovieDetails {
+  imdbId: string;
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+  synopsis: string;
+  genres: CanonicalGenre[];
+  moods: MoodId[];
+  runtimeMinutes: number | null;
+  director: string | null;
+  cast: string;
+  wikipediaUrl: string | null;
+}
+
+export interface MovieRecord {
+  id: string;
+  imdbId?: string;
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+  synopsis: string;
+  genres: CanonicalGenre[];
+  moods: MoodId[];
+  runtimeMinutes?: number | null;
+  director?: string | null;
+  cast?: string;
+  sourceNote?: string;
+  wikipediaUrl?: string | null;
+  watched: boolean;
+  addedAt: string;
+  watchedAt?: string;
+}
+
+export interface SearchApiResponse {
+  query: string;
+  results: SearchCandidate[];
+}
+
+export interface ApiErrorResponse {
+  error: string;
+}

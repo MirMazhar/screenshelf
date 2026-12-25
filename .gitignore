@@ -1,0 +1,19 @@
+# Dependencies & build output
+node_modules
+dist
+.wrangler
+
+# Environment & secrets
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local tooling & caches
+graphify-out
+*.log
+.DS_Store
+Thumbs.db
