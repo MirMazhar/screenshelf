@@ -27,7 +27,8 @@ Good movie and series recommendations pop up everywhere — a reel, a friend's t
 - **Smart search hygiene** — `350 ms` debounce, 2-character minimum, `AbortController` race-condition cancellation, and Cloudflare edge caching (`1 h` search / `24 h` details).
 - **Installable & auto-updating PWA** — install from Chrome, Edge, or Safari; updates roll out automatically via the service worker (`skipWaiting` + `clientsClaim`). Includes Android **Web Share Target** so sharing text directly from Instagram opens straight into search.
 - **Editorial, clutter-free design** — Warm Archival Paper (`#F6F4EF`) and Warm Dark Theater (`#121110`) themes with `Instrument Serif`, `DM Sans`, and `JetBrains Mono`. No gradients, no neon glows, no dashboard noise.
-- **Offline & private** — watchlist lives in `localStorage` with one-click JSON export and validated merge import. No accounts, no tracking, no backend database to maintain.
+- **Optional accounts & cross-device sync** — sign in with a simple username & password (stored securely in free **Cloudflare D1** with PBKDF2-SHA256 + signed `HttpOnly` cookie sessions) to keep your phone and laptop automatically in sync. Local guest titles merge in automatically when you sign in.
+- **Offline & private** — works out of the box in `localStorage` with one-click JSON export and validated merge import. No emails, no OAuth setup, no tracking.
 
 ## Architecture
 
@@ -35,6 +36,7 @@ Good movie and series recommendations pop up everywhere — a reel, a friend's t
 flowchart LR
   User["Browser / Installed PWA"] -->|"350ms debounced search"| Worker["Cloudflare Worker (Hono)"]
   Worker --> Cache["Edge Cache (1h / 24h)"]
+  Worker -->|"Auth & Sync (HttpOnly cookie)"| D1["Cloudflare D1 (SQLite)"]
   Worker -->|"Search & Posters"| IMDb["IMDb Suggestion CDN"]
   Worker -->|"Genres, Runtime, Director"| Wikidata["Wikidata SPARQL"]
   Worker -->|"Synopsis & Fallback"| Wiki["Wikipedia REST API"]
@@ -56,23 +58,26 @@ Open the local URL printed by Vite (typically `http://localhost:5173`).
 
 ## Deploy Free on Cloudflare Workers
 
-Cloudflare Workers Free Tier allows **100,000 requests/day**, which is more than enough for personal use.
+Cloudflare Workers Free Tier allows **100,000 requests/day**, and Cloudflare D1 Free Tier allows **5M reads/day & 100k writes/day** — plenty for personal use.
 
 ```bash
 npx wrangler login
+npx wrangler d1 create screenshelf-db        # copy the database_id into wrangler.jsonc
+npx wrangler d1 migrations apply screenshelf-db --remote
+npx wrangler secret put AUTH_SECRET          # enter a random 32+ byte secret
 npm run deploy
 ```
 
 Wrangler publishes both the Hono API (`/api/*`) and the static PWA bundle (`dist/client/`) to your `*.workers.dev` URL. To update later, run `npm run deploy` — installed devices pick up the new version automatically.
 
-> **No environment variables or secrets are required.** Do not commit `.dev.vars`, `.env`, or API tokens if you customize the app.
+> **Keep secrets out of Git.** For local dev, put `AUTH_SECRET=<random-hex>` in `.dev.vars` (gitignored). Without `DB` and `AUTH_SECRET`, the app still works seamlessly in local-only guest mode.
 
 ## Security & Privacy
 
-- **Zero secrets in code** — all data sources are public, keyless endpoints.
-- **Input validation** — IMDb IDs are strictly validated (`^tt\d{5,10}$`) before SPARQL queries to prevent injection; Wikipedia fallback slugs reject path traversal, control characters, and external hosts.
+- **Zero upstream API keys in code** — all movie metadata sources are public, keyless endpoints.
+- **Hardened auth** — passwords hashed with Web Crypto PBKDF2-SHA256 (`100,000` iterations + random 16-byte salt), constant-time verification, dummy hash check on unknown usernames, HMAC-SHA256 signed `HttpOnly` / `SameSite=Lax` / `Secure` cookies, and `Cache-Control: no-store` on all auth & watchlist routes.
+- **Input & SQL safety** — D1 queries use strict parameterized `.bind(...)` statements; IMDb IDs are validated (`^tt\d{5,10}$`) before SPARQL queries; Wikipedia fallback slugs reject traversal and external hosts.
 - **Safe URL handling** — external Wikipedia and poster links allow only `http:` / `https:` URLs, and imported JSON backups are strictly sanitized and size-capped (`5 MB`).
-- **Local-first** — your watchlist stays on your device unless you export a backup JSON file.
 
 ## Scripts
 
@@ -100,7 +105,7 @@ Wrangler publishes both the Hono API (`/api/*`) and the static PWA bundle (`dist
 
 - IMDb's suggestion endpoint is public and keyless, but unofficial (up to 8 results per query).
 - Very new or niche titles may miss director/runtime/synopsis on Wikidata/Wikipedia — use **Add manually** or edit genres directly inside the drawer.
-- Watchlist data is device-local right now; use **Backup → Export / Import JSON** to move between devices.
+- Watchlist data syncs automatically across devices once signed in; signed-out guests stay device-local with **Backup → Export / Import JSON**.
 
 ## License
 

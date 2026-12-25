@@ -7,6 +7,14 @@
     "not_found_handling": "single-page-application",
     "binding": "ASSETS"
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "screenshelf-db",
+      "database_id": "2912e4f8-4656-45fa-b9e3-d3c347babcbb",
+      "migrations_dir": "migrations"
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {

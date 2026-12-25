@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CANONICAL_GENRES, deriveMoods } from '../shared/genres.ts';
-import type { CanonicalGenre, MoodId, MovieDetails, MovieRecord, SearchCandidate } from '../shared/types.ts';
+import type {
+  AuthUser,
+  CanonicalGenre,
+  MoodId,
+  MovieDetails,
+  MovieRecord,
+  SearchCandidate,
+} from '../shared/types.ts';
+import { AuthModal } from './components/AuthModal.tsx';
 import { EmptyState } from './components/EmptyState.tsx';
 import { Header } from './components/Header.tsx';
 import { ManualAddModal, type ManualMovieInput } from './components/ManualAddModal.tsx';
@@ -9,6 +17,15 @@ import { MovieDetailModal } from './components/MovieDetailModal.tsx';
 import { MovieShelf } from './components/MovieShelf.tsx';
 import { QuickAddBar } from './components/QuickAddBar.tsx';
 import { readSharedQueryFromUrl, usePwa } from './hooks/usePwa.ts';
+import {
+  ApiError,
+  deleteCloudMovieApi,
+  fetchWatchlistApi,
+  getCurrentUserApi,
+  logoutApi,
+  mergeCloudMoviesApi,
+  upsertCloudMovieApi,
+} from './lib/api.ts';
 import {
   createMovieId,
   exportMoviesJson,
@@ -30,6 +47,7 @@ interface ToastState {
 
 const TOAST_DURATION_MS = 3200;
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+const SYNC_THROTTLE_MS = 30_000;
 
 export function App() {
   const [movies, setMovies] = useState<MovieRecord[]>(() => loadMovies());
@@ -43,9 +61,25 @@ export function App() {
   const [manualSeedTitle, setManualSeedTitle] = useState('');
   const [externalSearchQuery, setExternalSearchQuery] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [cloudEnabled, setCloudEnabled] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(0);
+  const moviesRef = useRef(movies);
+  const userRef = useRef(user);
+  const lastSyncAtRef = useRef(0);
+  const syncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    moviesRef.current = movies;
+  }, [movies]);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
 
   const showToast = useCallback((message: string, isError = false) => {
     if (toastTimerRef.current !== null) {
@@ -93,6 +127,136 @@ export function App() {
       setExternalSearchQuery(shared);
     }
   }, []);
+
+  const handleCloudError = useCallback(
+    (err: unknown, fallbackMessage?: string) => {
+      if (err instanceof ApiError && err.status === 401) {
+        if (userRef.current) {
+          userRef.current = null;
+          setUser(null);
+          showToast('Session expired. Please sign in again.', true);
+        }
+        return true;
+      }
+      if (fallbackMessage) {
+        showToast(fallbackMessage, true);
+      }
+      return false;
+    },
+    [showToast]
+  );
+
+  const pullCloudWatchlist = useCallback(
+    async (options: { showSuccessToast?: boolean; showErrors?: boolean } = {}) => {
+      if (!userRef.current || syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      setSyncing(true);
+      try {
+        const cloudMovies = await fetchWatchlistApi();
+        if (!userRef.current) return;
+        setMovies(cloudMovies);
+        saveMovies(cloudMovies);
+        lastSyncAtRef.current = Date.now();
+        if (options.showSuccessToast) {
+          showToast('Synced with cloud.');
+        }
+      } catch (err) {
+        handleCloudError(
+          err,
+          options.showErrors
+            ? err instanceof Error
+              ? err.message
+              : 'Could not sync with cloud right now.'
+            : undefined
+        );
+      } finally {
+        syncInFlightRef.current = false;
+        setSyncing(false);
+      }
+    },
+    [handleCloudError, showToast]
+  );
+
+  const syncUpsertMovie = useCallback(
+    (record: MovieRecord) => {
+      if (!userRef.current) return;
+      void upsertCloudMovieApi(record).catch((err) => {
+        handleCloudError(err, 'Saved locally, but cloud sync failed.');
+      });
+    },
+    [handleCloudError]
+  );
+
+  const syncDeleteMovie = useCallback(
+    (movieId: string) => {
+      if (!userRef.current) return;
+      void deleteCloudMovieApi(movieId).catch((err) => {
+        handleCloudError(err, 'Removed locally, but cloud sync failed.');
+      });
+    },
+    [handleCloudError]
+  );
+
+  // Hydrate auth session and cloud watchlist on mount
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrapAuth = async () => {
+      try {
+        const res = await getCurrentUserApi();
+        if (cancelled) return;
+        setCloudEnabled(Boolean(res.cloudEnabled));
+
+        if (res.user) {
+          userRef.current = res.user;
+          setUser(res.user);
+          syncInFlightRef.current = true;
+          setSyncing(true);
+          try {
+            const cloudMovies = await fetchWatchlistApi();
+            if (cancelled || !userRef.current) return;
+            setMovies(cloudMovies);
+            saveMovies(cloudMovies);
+            lastSyncAtRef.current = Date.now();
+          } catch (err) {
+            if (!cancelled) {
+              handleCloudError(err);
+            }
+          } finally {
+            syncInFlightRef.current = false;
+            if (!cancelled) {
+              setSyncing(false);
+            }
+          }
+        }
+      } catch {
+        // Offline or auth unavailable: stay in local guest mode silently.
+      }
+    };
+
+    void bootstrapAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, [handleCloudError]);
+
+  // Background cloud sync on window focus / tab visibility change (throttled to 30s)
+  useEffect(() => {
+    if (!user) return;
+
+    const maybeSync = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastSyncAtRef.current < SYNC_THROTTLE_MS) return;
+      void pullCloudWatchlist();
+    };
+
+    window.addEventListener('focus', maybeSync);
+    document.addEventListener('visibilitychange', maybeSync);
+    return () => {
+      window.removeEventListener('focus', maybeSync);
+      document.removeEventListener('visibilitychange', maybeSync);
+    };
+  }, [pullCloudWatchlist, user]);
 
   const toWatchCount = useMemo(() => movies.filter((m) => !m.watched).length, [movies]);
   const watchedCount = movies.length - toWatchCount;
@@ -202,8 +366,9 @@ export function App() {
       setMovies((prev) => [record, ...prev]);
       setWatchFilter('to-watch');
       showToast(`Saved “${record.title}”.`);
+      syncUpsertMovie(record);
     },
-    [movies, showToast]
+    [movies, showToast, syncUpsertMovie]
   );
 
   const handleOpenManualAdd = useCallback((seedTitle = '') => {
@@ -243,8 +408,9 @@ export function App() {
       setManualAddOpen(false);
       setWatchFilter('to-watch');
       showToast(`Saved “${record.title}”.`);
+      syncUpsertMovie(record);
     },
-    [movies, showToast]
+    [movies, showToast, syncUpsertMovie]
   );
 
   const handleToggleWatched = useCallback(
@@ -253,36 +419,41 @@ export function App() {
       if (!target) return;
 
       const nextWatched = !target.watched;
-      setMovies((prev) =>
-        prev.map((m) =>
-          m.id === movieId
-            ? {
-                ...m,
-                watched: nextWatched,
-                watchedAt: nextWatched ? new Date().toISOString() : undefined,
-              }
-            : m
-        )
-      );
+      const updated: MovieRecord = {
+        ...target,
+        watched: nextWatched,
+        watchedAt: nextWatched ? new Date().toISOString() : undefined,
+      };
+      setMovies((prev) => prev.map((m) => (m.id === movieId ? updated : m)));
       showToast(nextWatched ? `Marked “${target.title}” as watched.` : `Moved “${target.title}” to To Watch.`);
+      syncUpsertMovie(updated);
     },
-    [movies, showToast]
+    [movies, showToast, syncUpsertMovie]
   );
 
-  const handleUpdateGenres = useCallback((movieId: string, genres: CanonicalGenre[]) => {
-    const clean: CanonicalGenre[] = genres.length > 0 ? genres : ['Other'];
-    const moods = deriveMoods(clean);
-    setMovies((prev) => prev.map((m) => (m.id === movieId ? { ...m, genres: clean, moods } : m)));
-  }, []);
+  const handleUpdateGenres = useCallback(
+    (movieId: string, genres: CanonicalGenre[]) => {
+      const target = moviesRef.current.find((m) => m.id === movieId);
+      if (!target) return;
+      const clean: CanonicalGenre[] = genres.length > 0 ? genres : ['Other'];
+      const moods = deriveMoods(clean);
+      const updated: MovieRecord = { ...target, genres: clean, moods };
+      setMovies((prev) => prev.map((m) => (m.id === movieId ? updated : m)));
+      syncUpsertMovie(updated);
+    },
+    [syncUpsertMovie]
+  );
 
   const handleUpdateSourceNote = useCallback(
     (movieId: string, note: string) => {
-      setMovies((prev) =>
-        prev.map((m) => (m.id === movieId ? { ...m, sourceNote: note || undefined } : m))
-      );
+      const target = moviesRef.current.find((m) => m.id === movieId);
+      if (!target) return;
+      const updated: MovieRecord = { ...target, sourceNote: note || undefined };
+      setMovies((prev) => prev.map((m) => (m.id === movieId ? updated : m)));
       showToast('Note saved.');
+      syncUpsertMovie(updated);
     },
-    [showToast]
+    [showToast, syncUpsertMovie]
   );
 
   const handleRemoveMovie = useCallback(
@@ -293,8 +464,9 @@ export function App() {
       if (target) {
         showToast(`Removed “${target.title}”.`);
       }
+      syncDeleteMovie(movieId);
     },
-    [movies, showToast]
+    [movies, showToast, syncDeleteMovie]
   );
 
   const handlePickForMe = useCallback(() => {
@@ -331,6 +503,75 @@ export function App() {
     setManualAddOpen(false);
   }, []);
 
+  const handleOpenAuth = useCallback(() => {
+    setAuthOpen(true);
+  }, []);
+
+  const handleCloseAuth = useCallback(() => {
+    setAuthOpen(false);
+  }, []);
+
+  const handleAuthSuccess = useCallback(
+    async (authenticatedUser: AuthUser) => {
+      setAuthOpen(false);
+      userRef.current = authenticatedUser;
+      setUser(authenticatedUser);
+      syncInFlightRef.current = true;
+      setSyncing(true);
+
+      try {
+        const localMovies = moviesRef.current;
+        if (localMovies.length > 0) {
+          const { movies: syncedMovies, addedCount } = await mergeCloudMoviesApi(localMovies);
+          setMovies(syncedMovies);
+          saveMovies(syncedMovies);
+          lastSyncAtRef.current = Date.now();
+          if (addedCount > 0) {
+            showToast(
+              `Signed in as @${authenticatedUser.username}. Synced ${addedCount} new ${addedCount === 1 ? 'item' : 'items'}.`
+            );
+          } else {
+            showToast(`Signed in as @${authenticatedUser.username}. Watchlist up to date.`);
+          }
+        } else {
+          const cloudMovies = await fetchWatchlistApi();
+          setMovies(cloudMovies);
+          saveMovies(cloudMovies);
+          lastSyncAtRef.current = Date.now();
+          showToast(`Signed in as @${authenticatedUser.username}.`);
+        }
+      } catch (err) {
+        handleCloudError(
+          err,
+          err instanceof Error ? err.message : 'Signed in, but could not sync your watchlist.'
+        );
+      } finally {
+        syncInFlightRef.current = false;
+        setSyncing(false);
+      }
+    },
+    [handleCloudError, showToast]
+  );
+
+  const handleSyncNow = useCallback(() => {
+    void pullCloudWatchlist({ showSuccessToast: true, showErrors: true });
+  }, [pullCloudWatchlist]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await logoutApi();
+    } catch {
+      // Ignore network errors while clearing local signed-in state.
+    }
+    userRef.current = null;
+    setUser(null);
+    setActiveMovieId(null);
+    setMovies([]);
+    saveMovies([]);
+    lastSyncAtRef.current = 0;
+    showToast('Signed out.');
+  }, [showToast]);
+
   const handleExternalQueryConsumed = useCallback(() => {
     setExternalSearchQuery(null);
   }, []);
@@ -355,6 +596,19 @@ export function App() {
           parts.push(`Skipped ${skipped} invalid ${skipped === 1 ? 'entry' : 'entries'}.`);
         }
         showToast(parts.join(' '));
+
+        if (userRef.current) {
+          try {
+            const { movies: syncedMovies } = await mergeCloudMoviesApi(valid);
+            if (userRef.current) {
+              setMovies(syncedMovies);
+              saveMovies(syncedMovies);
+              lastSyncAtRef.current = Date.now();
+            }
+          } catch (err) {
+            handleCloudError(err, 'Imported locally, but cloud sync failed.');
+          }
+        }
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : 'Could not import this backup file.',
@@ -362,7 +616,7 @@ export function App() {
         );
       }
     },
-    [movies, showToast]
+    [handleCloudError, movies, showToast]
   );
 
   const handleClearFilters = useCallback(() => {
@@ -383,6 +637,12 @@ export function App() {
         onExport={handleExport}
         onImportFile={(file) => void handleImportFile(file)}
         onResetView={handleResetView}
+        user={user}
+        cloudEnabled={cloudEnabled}
+        syncing={syncing}
+        onOpenAuth={handleOpenAuth}
+        onSyncNow={handleSyncNow}
+        onLogout={() => void handleLogout()}
       />
 
       <main className="app-main">
@@ -458,6 +718,12 @@ export function App() {
         initialTitle={manualSeedTitle}
         onClose={handleCloseManualModal}
         onAdd={handleAddManualMovie}
+      />
+
+      <AuthModal
+        isOpen={authOpen}
+        onClose={handleCloseAuth}
+        onAuthenticated={(authenticatedUser) => void handleAuthSuccess(authenticatedUser)}
       />
 
       <div className="toast-region" aria-live="polite" aria-atomic="true">

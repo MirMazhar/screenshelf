@@ -84,3 +84,26 @@ export interface SearchApiResponse {
 export interface ApiErrorResponse {
   error: string;
 }
+
+export interface AuthUser {
+  id: string;
+  username: string;
+}
+
+export interface AuthMeResponse {
+  user: AuthUser | null;
+  cloudEnabled: boolean;
+}
+
+export interface AuthSuccessResponse {
+  user: AuthUser;
+}
+
+export interface WatchlistResponse {
+  movies: MovieRecord[];
+}
+
+export interface WatchlistMergeResponse {
+  movies: MovieRecord[];
+  addedCount: number;
+}

@@ -1380,3 +1380,115 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* ── Auth & Account Menu ───────────────────────────────────── */
+.account-btn {
+  max-width: 170px;
+  padding: 0 11px;
+}
+
+.account-username {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 112px;
+}
+
+@media (max-width: 420px) {
+  .account-btn {
+    max-width: 132px;
+    padding: 0 9px;
+  }
+
+  .account-username {
+    max-width: 82px;
+  }
+}
+
+.dropdown-divider {
+  height: 1px;
+  margin: 5px 6px;
+  background-color: var(--border);
+}
+
+.dropdown-item:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.dropdown-item:disabled:hover {
+  background-color: transparent;
+}
+
+.dropdown-item--danger:hover:not(:disabled) {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.auth-segmented {
+  width: 100%;
+  display: flex;
+}
+
+.auth-segmented .segmented-btn {
+  flex: 1;
+  justify-content: center;
+}
+
+.auth-intro {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.auth-error-banner {
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-input {
+  padding-right: 40px;
+}
+
+.password-toggle-btn {
+  position: absolute;
+  right: 4px;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  transition: background-color var(--t-fast), color var(--t-fast);
+}
+
+.password-toggle-btn:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+  color: var(--ink);
+}
+
+.password-toggle-btn:disabled {
+  opacity: 0.5;
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--ink-secondary);
+  line-height: 1.4;
+}

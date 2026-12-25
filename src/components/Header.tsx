@@ -1,5 +1,6 @@
-import { Download, Moon, MoreVertical, Sun, Upload } from 'lucide-react';
+import { Download, LogIn, LogOut, Moon, MoreVertical, RefreshCw, Sun, Upload, User } from 'lucide-react';
 import { type ChangeEvent, useEffect, useRef, useState } from 'react';
+import type { AuthUser } from '../../shared/types.ts';
 import type { ThemeMode } from '../lib/storage.ts';
 
 interface HeaderProps {
@@ -10,6 +11,12 @@ interface HeaderProps {
   onExport: () => void;
   onImportFile: (file: File) => void;
   onResetView?: () => void;
+  user: AuthUser | null;
+  cloudEnabled: boolean;
+  syncing: boolean;
+  onOpenAuth: () => void;
+  onSyncNow: () => void;
+  onLogout: () => void;
 }
 
 export function Header({
@@ -20,6 +27,12 @@ export function Header({
   onExport,
   onImportFile,
   onResetView,
+  user,
+  cloudEnabled,
+  syncing,
+  onOpenAuth,
+  onSyncNow,
+  onLogout,
 }: HeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
@@ -69,6 +82,16 @@ export function Header({
     fileInputRef.current?.click();
   };
 
+  const handleSyncClick = () => {
+    setMenuOpen(false);
+    onSyncNow();
+  };
+
+  const handleLogoutClick = () => {
+    setMenuOpen(false);
+    onLogout();
+  };
+
   return (
     <header className="app-header">
       <div className="container header-inner">
@@ -99,6 +122,18 @@ export function Header({
             </button>
           )}
 
+          {!user && cloudEnabled && (
+            <button
+              type="button"
+              className="icon-btn icon-btn--outlined"
+              onClick={onOpenAuth}
+              aria-label="Sign in"
+            >
+              <LogIn size={16} aria-hidden="true" />
+              <span>Sign in</span>
+            </button>
+          )}
+
           <button
             type="button"
             className="icon-btn icon-btn--square"
@@ -110,21 +145,57 @@ export function Header({
           </button>
 
           <div className="menu-wrap" ref={menuWrapRef}>
-            <button
-              ref={menuBtnRef}
-              type="button"
-              className="icon-btn icon-btn--square"
-              onClick={() => setMenuOpen((prev) => !prev)}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              aria-label="Backup options"
-              title="Backup options"
-            >
-              <MoreVertical size={18} aria-hidden="true" />
-            </button>
+            {user ? (
+              <button
+                ref={menuBtnRef}
+                type="button"
+                className="icon-btn icon-btn--outlined account-btn"
+                onClick={() => setMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label={`Account menu for @${user.username}`}
+                title={`@${user.username}`}
+              >
+                {syncing ? (
+                  <RefreshCw size={15} className="spin" aria-hidden="true" />
+                ) : (
+                  <User size={15} aria-hidden="true" />
+                )}
+                <span className="account-username">@{user.username}</span>
+              </button>
+            ) : (
+              <button
+                ref={menuBtnRef}
+                type="button"
+                className="icon-btn icon-btn--square"
+                onClick={() => setMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label="Backup options"
+                title="Backup options"
+              >
+                <MoreVertical size={18} aria-hidden="true" />
+              </button>
+            )}
 
             {menuOpen && (
-              <div className="dropdown-menu" role="menu" aria-label="Backup options">
+              <div
+                className="dropdown-menu"
+                role="menu"
+                aria-label={user ? 'Account and backup options' : 'Backup options'}
+              >
+                {user && (
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    role="menuitem"
+                    onClick={handleSyncClick}
+                    disabled={syncing}
+                  >
+                    <RefreshCw size={16} className={syncing ? 'spin' : undefined} aria-hidden="true" />
+                    <span>{syncing ? 'Syncing…' : 'Sync now'}</span>
+                  </button>
+                )}
                 <button type="button" className="dropdown-item" role="menuitem" onClick={handleExportClick}>
                   <Download size={16} aria-hidden="true" />
                   <span>Export JSON</span>
@@ -133,6 +204,20 @@ export function Header({
                   <Upload size={16} aria-hidden="true" />
                   <span>Import JSON</span>
                 </button>
+                {user && (
+                  <>
+                    <div className="dropdown-divider" role="separator" />
+                    <button
+                      type="button"
+                      className="dropdown-item dropdown-item--danger"
+                      role="menuitem"
+                      onClick={handleLogoutClick}
+                    >
+                      <LogOut size={16} aria-hidden="true" />
+                      <span>Sign out</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
