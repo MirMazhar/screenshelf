@@ -1,6 +1,6 @@
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_RAW_BYTES = 10 * 1024 * 1024;
-const MAX_DIMENSION = 1280;
+const DEFAULT_MAX_DIMENSION = 1280;
 const PRIMARY_QUALITY = 0.82;
 const FALLBACK_QUALITY = 0.68;
 const MAX_DATA_URL_CHARS = 1_900_000;
@@ -14,7 +14,10 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-export async function compressScreenshotToDataUrl(file: File): Promise<string> {
+export async function compressScreenshotToDataUrl(
+  file: File,
+  maxDimension = DEFAULT_MAX_DIMENSION
+): Promise<string> {
   if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
     throw new Error('Choose a JPG, PNG, or WebP image.');
   }
@@ -37,7 +40,7 @@ export async function compressScreenshotToDataUrl(file: File): Promise<string> {
       throw new Error('Could not determine image dimensions.');
     }
 
-    const scale = Math.min(1, MAX_DIMENSION / Math.max(width, height));
+    const scale = Math.min(1, maxDimension / Math.max(width, height));
     const targetWidth = Math.max(1, Math.round(width * scale));
     const targetHeight = Math.max(1, Math.round(height * scale));
 

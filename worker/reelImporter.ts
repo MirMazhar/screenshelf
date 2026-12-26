@@ -1,6 +1,9 @@
 import type {
+  MatchConfidence,
   MovieDetails,
   ReelImportResult,
+  ReelMatchMode,
+  ReelMovieMatchMeta,
   ReelPlatform,
   SearchCandidate,
 } from '../shared/types';
@@ -15,6 +18,8 @@ import type { FetchLike } from './movieProvider';
 export const TEXT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 export const VISION_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
 export const MAX_EXTRACTED_TITLES = 10;
+export const MAX_SCENE_GUESSES = 5;
+export const MAX_IMAGES_PER_IMPORT = 2;
 export const MAX_PASTED_TEXT_LENGTH = 8000;
 export const MIN_PASTED_TEXT_LENGTH = 10;
 export const MAX_IMAGE_BYTES = 1_500_000;
@@ -27,6 +32,7 @@ export const MAX_PENDING_CAPTION_LENGTH = 1500;
 const MAX_URL_LENGTH = 2048;
 const MAX_REASON_LENGTH = 240;
 const MAX_TITLE_LENGTH = 160;
+const MAX_CLUE_LENGTH = 160;
 const MAX_BASE64_LENGTH = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
 const MAX_RAW_BASE64_CHARS = MAX_BASE64_LENGTH + 65_536;
 const REEL_JOB_TOKEN_TTL_SECONDS = 15 * 60;
@@ -110,13 +116,18 @@ export interface AiRunner {
 export interface ExtractedTitle {
   title: string;
   year: number | null;
+  confidence?: MatchConfidence;
+  clue?: string;
 }
 
 export interface AiExtractionResult {
   isMovieRelated: boolean;
+  matchMode: ReelMatchMode;
   reason: string;
   titles: ExtractedTitle[];
 }
+
+const VALID_CONFIDENCES = new Set<MatchConfidence>(['high', 'likely', 'possible']);
 
 export interface ReelCacheRow {
   url_key: string;
@@ -718,11 +729,15 @@ export function parseAiExtractionJson(raw: unknown): AiExtractionResult {
   }
 
   const isMovieRelated = obj.isMovieRelated === true;
+  const matchMode: ReelMatchMode = obj.matchMode === 'scene-guess' ? 'scene-guess' : 'explicit';
+  const maxTitles = matchMode === 'scene-guess' ? MAX_SCENE_GUESSES : MAX_EXTRACTED_TITLES;
   const rawReason = typeof obj.reason === 'string' ? obj.reason.replace(/\s+/g, ' ').trim() : '';
   const reason = (
     rawReason ||
     (isMovieRelated
-      ? 'Movie or series recommendations detected.'
+      ? matchMode === 'scene-guess'
+        ? 'Likely movie or series matches identified from the scene or dialogue.'
+        : 'Movie or series recommendations detected.'
       : 'This content does not appear to recommend movies or series.')
   ).slice(0, MAX_REASON_LENGTH);
 
@@ -732,10 +747,14 @@ export function parseAiExtractionJson(raw: unknown): AiExtractionResult {
     for (const entry of obj.titles) {
       let rawTitle = '';
       let rawYear: unknown = null;
+      let rawConfidence: unknown = undefined;
+      let rawClue: unknown = undefined;
       if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
         const item = entry as Record<string, unknown>;
         rawTitle = typeof item.title === 'string' ? item.title : '';
         rawYear = item.year;
+        rawConfidence = item.confidence;
+        rawClue = item.clue;
       } else if (typeof entry === 'string') {
         rawTitle = entry;
       }
@@ -749,8 +768,23 @@ export function parseAiExtractionJson(raw: unknown): AiExtractionResult {
         continue;
       }
       seen.add(key);
-      titles.push({ title, year: sanitizeYear(rawYear) });
-      if (titles.length >= MAX_EXTRACTED_TITLES) {
+
+      const extracted: ExtractedTitle = { title, year: sanitizeYear(rawYear) };
+      if (typeof rawConfidence === 'string') {
+        const normalizedConfidence = rawConfidence.trim().toLowerCase() as MatchConfidence;
+        if (VALID_CONFIDENCES.has(normalizedConfidence)) {
+          extracted.confidence = normalizedConfidence;
+        }
+      }
+      if (typeof rawClue === 'string') {
+        const cleanedClue = rawClue.replace(/\s+/g, ' ').trim().slice(0, MAX_CLUE_LENGTH);
+        if (cleanedClue) {
+          extracted.clue = cleanedClue;
+        }
+      }
+
+      titles.push(extracted);
+      if (titles.length >= maxTitles) {
         break;
       }
     }
@@ -758,21 +792,27 @@ export function parseAiExtractionJson(raw: unknown): AiExtractionResult {
 
   return {
     isMovieRelated,
+    matchMode,
     reason,
     titles,
   };
 }
 
 const TEXT_EXTRACTION_SYSTEM_PROMPT = [
-  'You are a strict movie and TV series recommendation gatekeeper.',
-  'Given text (a video transcript, social media caption, or OCR text from a screenshot), determine whether it recommends, lists, reviews, or names specific movies or TV series to watch.',
-  'Return ONLY valid JSON matching this exact schema (no markdown, no commentary):',
-  '{"isMovieRelated": boolean, "reason": string, "titles": [{"title": string, "year": number | null}]}',
-  'Rules:',
-  '- Set isMovieRelated to false and titles to [] for non-movie content such as cooking, tech tutorials, fitness, music playlists, comedy skits, travel vlogs, finance, sports, or general life advice.',
-  '- Ignore hashtags, social handles, creator names, channel names, and actor/director names unless they are literally part of a movie or series title.',
-  '- Extract up to 10 distinct movie or TV series titles in the order mentioned.',
-  '- Include release year (integer 1880-2100) only when stated or unambiguously known; otherwise null.',
+  'You are a movie and TV series identifier and recommendation gatekeeper.',
+  'Given text (a video transcript, social media caption, spoken dialogue, scene description, or Vision analysis of screenshots), classify it into one of three cases and return ONLY valid JSON matching this exact schema (no markdown, no commentary):',
+  '{"isMovieRelated": boolean, "matchMode": "explicit" | "scene-guess", "reason": string, "titles": [{"title": string, "year": number | null, "confidence": "high" | "likely" | "possible", "clue": string}]}',
+  'Case 1 (explicit): The text explicitly lists, reviews, or recommends movie/TV titles.',
+  '- Set isMovieRelated: true, matchMode: "explicit", and return up to 10 distinct titles in the order mentioned.',
+  '- Set confidence to "high" and clue to a brief note or "".',
+  '- ALWAYS include the exact release year (integer 1880-2100) when unambiguously known for classic/famous films (e.g., Se7en -> 1995, Oldboy -> 2003, Fight Club -> 1999, Inception -> 2010, 3 Idiots -> 2009).',
+  'Case 2 (scene-guess): The text contains NO explicit movie title, OR is a spoken dialogue/quote/character exchange/scene description from a movie or TV series (including clues like "actor looks like...", "Korean thriller elevator scene", or "TEXT_LIST:" / "MOVIE_SCENE:" output from Vision).',
+  '- Set isMovieRelated: true, matchMode: "scene-guess", and return the top 3-5 most likely movie/TV matches ordered best-first.',
+  '- Include the release year (integer 1880-2100) when known, confidence ("high", "likely", or "possible"), and a crisp 1-line clue explaining why it matches (e.g., "Famous courtroom quote by Col. Jessup").',
+  'Case 3 (not movie): Non-movie content (cooking recipe, tech tutorial, fitness, travel vlog, finance, sports, general life advice, unrelated chat).',
+  '- Set isMovieRelated: false, matchMode: "explicit", titles: [].',
+  'General rules:',
+  '- Ignore hashtags, social handles, creator names, and channel names unless they are literally part of a movie or series title.',
   '- Keep reason concise (one short sentence, under 200 characters).',
 ].join('\n');
 
@@ -784,6 +824,7 @@ export async function extractMoviesFromText(
   if (!truncated) {
     return {
       isMovieRelated: false,
+      matchMode: 'explicit',
       reason: 'No text was available to analyze.',
       titles: [],
     };
@@ -797,15 +838,15 @@ export async function extractMoviesFromText(
     temperature: 0.1,
     max_tokens: 800,
   });
-
   return parseAiExtractionJson(raw);
 }
 
-const VISION_TRANSCRIBE_PROMPT = [
-  'Read this screenshot carefully and transcribe any visible movie or TV series titles (and release years if visible), one per line.',
-  'Ignore app UI buttons, timestamps, usernames, hashtags, likes, and unrelated commentary.',
-  'If no movie or TV series titles appear in the image, respond with exactly: NO_MOVIE_TITLES',
-].join(' ');
+const VISION_ANALYZE_PROMPT = [
+  'Examine this screenshot carefully and classify it as ONE of the following three formats:',
+  '1. TEXT_LIST: followed by each visible movie or TV series title (and release year if shown), one per line. Ignore app UI buttons, timestamps, usernames, hashtags, likes, and unrelated commentary.',
+  '2. MOVIE_SCENE: describing any recognizable actors/characters, visible subtitles/captions/dialogue, setting/costume/lighting/era, on-screen text, and up to 5 likely movie/TV series guesses with release years and a brief reason for each.',
+  '3. NOT_MOVIE if it is clearly unrelated (food/recipe, settings screen, blank image, non-movie meme). Respond with exactly: NOT_MOVIE',
+].join('\n');
 
 function isMetaLicenseError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -828,44 +869,74 @@ function extractVisionText(raw: unknown): string {
   return '';
 }
 
-export async function extractMoviesFromImage(
+export async function extractMoviesFromImages(
   ai: AiRunner,
-  imageBytes: Uint8Array,
+  images: Uint8Array[],
   hintText?: string
 ): Promise<AiExtractionResult> {
-  const input = {
-    prompt: VISION_TRANSCRIBE_PROMPT,
-    image: Array.from(imageBytes),
-    max_tokens: 700,
-    temperature: 0.1,
-  };
-
-  let visionRaw: unknown;
-  try {
-    visionRaw = await ai.run(VISION_MODEL, input);
-  } catch (error) {
-    if (!isMetaLicenseError(error)) {
-      throw error;
-    }
-    await ai.run(VISION_MODEL, { prompt: 'agree' });
-    visionRaw = await ai.run(VISION_MODEL, input);
+  const cappedImages = images.slice(0, MAX_IMAGES_PER_IMPORT);
+  if (cappedImages.length === 0) {
+    return {
+      isMovieRelated: false,
+      matchMode: 'explicit',
+      reason: 'No screenshots provided.',
+      titles: [],
+    };
   }
 
-  const transcribed = extractVisionText(visionRaw);
-  const cleanedTranscribed =
-    !transcribed || /^NO_MOVIE_TITLES\.?$/i.test(transcribed) ? '' : transcribed;
-  const cleanedHint = hintText?.trim().slice(0, 500) ?? '';
+  const frameDescriptions: string[] = [];
+  for (let i = 0; i < cappedImages.length; i += 1) {
+    const input = {
+      prompt: VISION_ANALYZE_PROMPT,
+      image: Array.from(cappedImages[i]),
+      max_tokens: 700,
+      temperature: 0.1,
+    };
 
-  const combined = [cleanedHint, cleanedTranscribed].filter(Boolean).join('\n').trim();
+    let visionRaw: unknown;
+    try {
+      visionRaw = await ai.run(VISION_MODEL, input);
+    } catch (error) {
+      if (i !== 0 || !isMetaLicenseError(error)) {
+        throw error;
+      }
+      await ai.run(VISION_MODEL, { prompt: 'agree' });
+      visionRaw = await ai.run(VISION_MODEL, input);
+    }
+
+    const transcribed = extractVisionText(visionRaw);
+    if (!transcribed || /^(?:NOT_MOVIE|NO_MOVIE_TITLES)\.?$/i.test(transcribed)) {
+      continue;
+    }
+    frameDescriptions.push(
+      cappedImages.length > 1 ? `Screenshot ${i + 1}:\n${transcribed}` : transcribed
+    );
+  }
+
+  const cleanedHint = hintText?.trim().slice(0, 500) ?? '';
+  const parts: string[] = [...frameDescriptions];
+  if (cleanedHint) {
+    parts.push(`User clue: ${cleanedHint}`);
+  }
+  const combined = parts.join('\n\n').trim();
   if (!combined) {
     return {
       isMovieRelated: false,
-      reason: 'No movie or series titles were detected in this screenshot.',
+      matchMode: 'explicit',
+      reason: 'No movie list or recognizable scene was found in the screenshot(s).',
       titles: [],
     };
   }
 
   return extractMoviesFromText(ai, combined);
+}
+
+export async function extractMoviesFromImage(
+  ai: AiRunner,
+  imageBytes: Uint8Array,
+  hintText?: string
+): Promise<AiExtractionResult> {
+  return extractMoviesFromImages(ai, [imageBytes], hintText);
 }
 
 function pickBestCandidate(
@@ -883,7 +954,14 @@ function pickBestCandidate(
 
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
-    let score = -i * 0.1;
+    let score = -i * 0.5;
+
+    if (candidate.posterUrl) {
+      score += 1.5;
+    }
+    if (candidate.cast && candidate.cast.trim().length > 0) {
+      score += 1.0;
+    }
 
     const candidateKey = normalizeTitleKey(candidate.title);
     if (candidateKey === targetKey) {
@@ -920,23 +998,23 @@ function pickBestCandidate(
   return best;
 }
 
-export async function resolveExtractedTitles(
+export async function resolveExtractedTitlesWithMeta(
   titles: ExtractedTitle[],
   fetchImpl: FetchLike = fetch
-): Promise<MovieDetails[]> {
+): Promise<{ movies: MovieDetails[]; matchMeta: Record<string, ReelMovieMatchMeta> }> {
   const capped = titles.slice(0, MAX_EXTRACTED_TITLES);
   if (capped.length === 0) {
-    return [];
+    return { movies: [], matchMeta: {} };
   }
 
   const settled = await Promise.allSettled(
-    capped.map(async (item): Promise<MovieDetails | null> => {
+    capped.map(async (item): Promise<{ movie: MovieDetails; item: ExtractedTitle } | null> => {
       const candidates = await searchMovies(item.title, fetchImpl);
       const best = pickBestCandidate(candidates, item.title, item.year);
       if (!best) {
         return null;
       }
-      return fetchMovieDetails(
+      const movie = await fetchMovieDetails(
         {
           imdbId: best.imdbId,
           title: best.title,
@@ -946,10 +1024,12 @@ export async function resolveExtractedTitles(
         },
         fetchImpl
       );
+      return { movie, item };
     })
   );
 
   const movies: MovieDetails[] = [];
+  const matchMeta: Record<string, ReelMovieMatchMeta> = {};
   const seenImdbIds = new Set<string>();
   const seenTitleKeys = new Set<string>();
 
@@ -957,7 +1037,7 @@ export async function resolveExtractedTitles(
     if (outcome.status !== 'fulfilled' || !outcome.value) {
       continue;
     }
-    const movie = outcome.value;
+    const { movie, item } = outcome.value;
     const imdbKey = movie.imdbId.toLowerCase();
     const titleKey = normalizeTitleKey(movie.title);
     if (seenImdbIds.has(imdbKey) || (titleKey && seenTitleKeys.has(titleKey))) {
@@ -968,12 +1048,48 @@ export async function resolveExtractedTitles(
       seenTitleKeys.add(titleKey);
     }
     movies.push(movie);
+    if (item.confidence || item.clue) {
+      matchMeta[movie.imdbId] = {
+        confidence: item.confidence ?? 'likely',
+        clue: item.clue ?? '',
+      };
+    }
     if (movies.length >= MAX_EXTRACTED_TITLES) {
       break;
     }
   }
 
+  return { movies, matchMeta };
+}
+
+export async function resolveExtractedTitles(
+  titles: ExtractedTitle[],
+  fetchImpl: FetchLike = fetch
+): Promise<MovieDetails[]> {
+  const { movies } = await resolveExtractedTitlesWithMeta(titles, fetchImpl);
   return movies;
+}
+
+function sanitizeMatchMeta(raw: unknown): Record<string, ReelMovieMatchMeta> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const result: Record<string, ReelMovieMatchMeta> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const entry = value as Record<string, unknown>;
+    const rawConfidence =
+      typeof entry.confidence === 'string' ? entry.confidence.trim().toLowerCase() : '';
+    const confidence: MatchConfidence = VALID_CONFIDENCES.has(rawConfidence as MatchConfidence)
+      ? (rawConfidence as MatchConfidence)
+      : 'likely';
+    const clue =
+      typeof entry.clue === 'string' ? entry.clue.replace(/\s+/g, ' ').trim().slice(0, MAX_CLUE_LENGTH) : '';
+    result[key] = { confidence, clue };
+  }
+  return result;
 }
 
 export async function getCachedReel(
@@ -996,10 +1112,26 @@ export async function getCachedReel(
     return null;
   }
 
-  let movies: MovieDetails[];
+  let movies: MovieDetails[] = [];
+  let matchMode: ReelMatchMode = 'explicit';
+  let matchMeta: Record<string, ReelMovieMatchMeta> = {};
   try {
     const parsed = JSON.parse(row.movies_json) as unknown;
-    movies = Array.isArray(parsed) ? (parsed as MovieDetails[]) : [];
+    if (Array.isArray(parsed)) {
+      movies = parsed as MovieDetails[];
+      matchMode = 'explicit';
+    } else if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as Record<string, unknown>).movies)
+    ) {
+      const envelope = parsed as Record<string, unknown>;
+      movies = envelope.movies as MovieDetails[];
+      matchMode = envelope.matchMode === 'scene-guess' ? 'scene-guess' : 'explicit';
+      matchMeta = sanitizeMatchMeta(envelope.matchMeta);
+    } else {
+      return null;
+    }
   } catch {
     return null;
   }
@@ -1008,7 +1140,7 @@ export async function getCachedReel(
     ? (row.platform as ReelPlatform)
     : 'text';
 
-  return {
+  const result: ReelImportResult = {
     status: 'completed',
     isMovieRelated: row.is_movie_related === 1,
     reason: row.reason ?? '',
@@ -1017,7 +1149,12 @@ export async function getCachedReel(
     sourceLabel: getPlatformSourceLabel(platform),
     movies,
     cached: true,
+    matchMode,
   };
+  if (Object.keys(matchMeta).length > 0) {
+    result.matchMeta = matchMeta;
+  }
+  return result;
 }
 
 export async function saveCachedReel(
@@ -1028,9 +1165,16 @@ export async function saveCachedReel(
     isMovieRelated: boolean;
     reason: string;
     movies: MovieDetails[];
+    matchMode?: ReelMatchMode;
+    matchMeta?: Record<string, ReelMovieMatchMeta>;
   }
 ): Promise<void> {
   const createdAt = new Date().toISOString();
+  const payload = JSON.stringify({
+    movies: entry.movies,
+    matchMode: entry.matchMode ?? 'explicit',
+    matchMeta: entry.matchMeta ?? {},
+  });
   await db
     .prepare(
       `INSERT INTO reel_cache (url_key, platform, is_movie_related, reason, movies_json, created_at)
@@ -1047,7 +1191,7 @@ export async function saveCachedReel(
       entry.platform,
       entry.isMovieRelated ? 1 : 0,
       entry.reason.slice(0, MAX_REASON_LENGTH),
-      JSON.stringify(entry.movies),
+      payload,
       createdAt
     )
     .run();

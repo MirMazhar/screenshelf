@@ -22,7 +22,8 @@ Good movie and series recommendations pop up everywhere — a reel, a friend's t
 
 - **Zero API keys required** — searches IMDb's public autocomplete CDN and enriches metadata via Wikidata SPARQL + Wikipedia REST.
 - **Genre & Mood shelf** — groups your list cleanly **By Genre** (no duplicates) and maps titles to 5 practical moods: `Feel-Good`, `Mind-Bender`, `Edge of Seat`, `Deep & Moving`, and `Late-Night`.
-- **Import from Instagram Reels, Shorts & TikTok** — paste a social video link (or share directly from Instagram on Android) to fetch the transcript via **Supadata**, check if it's movie/series-related with **Cloudflare Workers AI** (`Llama 3.3 70B`), extract up to 10 titles, enrich them automatically, and add them with one tap (or **Auto-add**). Includes **Paste Text** and **Screenshot OCR** (`Llama 3.2 11B Vision`) fallbacks for silent or private reels, plus a 30-day D1 cache so popular reels cost zero repeat credits.
+- **Import from Instagram Reels, Shorts & TikTok** — paste a social video link (or share directly from Instagram on Android) to fetch the transcript via **Supadata**, check if it's movie/series-related with **Cloudflare Workers AI** (`Llama 3.3 70B`), extract up to 10 titles, enrich them automatically, and add them with one tap (or **Auto-add**). Includes **Paste Text** fallback and a 30-day D1 cache so popular reels cost zero repeat credits.
+- **Scene Detective** — uploader didn't name the movie? Upload **1–2 screenshots** of the scene (`Llama 3.2 11B Vision`) or paste spoken dialogue/clues — ScreenShelf fuses visual context, dialogue, and your optional hint into **top 3–5 ranked guesses** with confidence badges (`High match`, `Likely`, `Possible`), cast, 1-line reasoning, and a Google Lens fallback. Scene guesses are **never auto-added** so your shelf stays clean.
 - **Pick for Me** — indecisive? Tap one button to pick a random unwatched title from your active mood or genre filter.
 - **Context notes** — jot down *"Where I heard about it"* (e.g., `Instagram reel`, `Ali recommended`) right inside the detail drawer.
 - **Smart search hygiene** — `350 ms` debounce, 2-character minimum, `AbortController` race-condition cancellation, and Cloudflare edge caching (`1 h` search / `24 h` details).
@@ -39,7 +40,7 @@ flowchart LR
   Worker --> Cache["Edge Cache (1h / 24h)"]
   Worker -->|"Auth, Sync & Reel Cache"| D1["Cloudflare D1 (SQLite)"]
   Worker -->|"Reel Transcript (200/202)"| Supadata["Supadata API"]
-  Worker -->|"Movie Gate & Vision OCR"| AI["Workers AI (Llama 3.3 / 3.2)"]
+  Worker -->|"Movie Gate, Scene Detective & Vision"| AI["Workers AI (Llama 3.3 / 3.2)"]
   Worker -->|"Search & Posters"| IMDb["IMDb Suggestion CDN"]
   Worker -->|"Genres, Runtime, Director"| Wikidata["Wikidata SPARQL"]
   Worker -->|"Synopsis & Fallback"| Wiki["Wikipedia REST API"]
@@ -61,7 +62,7 @@ Open the local URL printed by Vite (typically `http://localhost:5173`).
 
 ## Deploy Free on Cloudflare Workers
 
-Cloudflare Workers Free Tier allows **100,000 requests/day**, and Cloudflare D1 Free Tier allows **5M reads/day & 100k writes/day** — plenty for personal use.
+Cloudflare Workers Free Tier allows **100,000 requests/day**, D1 Free Tier allows **5M reads/day & 100k writes/day**, and Workers AI Free Tier includes **10,000 Neurons/day** (hard-capped at \$0 on Workers Free).
 
 ```bash
 npx wrangler login
@@ -109,6 +110,8 @@ Wrangler publishes both the Hono API (`/api/*`) and the static PWA bundle (`dist
 
 - IMDb's suggestion endpoint is public and keyless, but unofficial (up to 8 results per query).
 - Very new or niche titles may miss director/runtime/synopsis on Wikidata/Wikipedia — use **Add manually** or edit genres directly inside the drawer.
+- **Scene Detective limits** — LLM scene matching works best for popular films/shows with recognizable actors, costumes, subtitles, or spoken dialogue; obscure music-only clips fall back cleanly to Google Lens.
+- **Android vs iOS Share Sheet** — Android Chrome/Edge registers ScreenShelf in the native Share Sheet after installing; iPhone users can add a 1-step Apple Shortcut opening `/?shared_url=[Shortcut Input]`.
 - Watchlist data syncs automatically across devices once signed in; signed-out guests stay device-local with **Backup → Export / Import JSON**.
 
 ## License

@@ -6,15 +6,20 @@ import type { Bindings } from '../index';
 import {
   DAILY_IMPORT_LIMIT,
   MAX_IMAGE_BYTES,
+  MAX_SCENE_GUESSES,
   REEL_CACHE_TTL_MS,
   SupadataTranscriptProvider,
   TEXT_MODEL,
   VISION_MODEL,
   decodeAndValidateImageBase64,
   extractMoviesFromImage,
+  extractMoviesFromImages,
+  getCachedReel,
   isValidJobId,
   normalizeReelUrl,
   parseAiExtractionJson,
+  resolveExtractedTitles,
+  saveCachedReel,
   signReelJobToken,
   verifyReelJobToken,
 } from '../reelImporter';
@@ -420,6 +425,7 @@ describe('parseAiExtractionJson', () => {
       )
     ).toEqual({
       isMovieRelated: true,
+      matchMode: 'explicit',
       reason: 'Lists sci-fi movies.',
       titles: [{ title: 'Inception', year: 2010 }],
     });
@@ -428,6 +434,7 @@ describe('parseAiExtractionJson', () => {
       'Sure, here is the JSON:\n```json\n{"isMovieRelated":true,"reason":"Great list","titles":[{"title":"Dune","year":2021}]}\n```\nHope that helps!';
     expect(parseAiExtractionJson({ response: fenced })).toEqual({
       isMovieRelated: true,
+      matchMode: 'explicit',
       reason: 'Great list',
       titles: [{ title: 'Dune', year: 2021 }],
     });
@@ -435,8 +442,46 @@ describe('parseAiExtractionJson', () => {
     const noisy = 'Result: {"isMovieRelated":false,"reason":"Cooking recipe","titles":[{"title":"Pasta"}]} done.';
     expect(parseAiExtractionJson(noisy)).toEqual({
       isMovieRelated: false,
+      matchMode: 'explicit',
       reason: 'Cooking recipe',
       titles: [],
+    });
+  });
+
+  it('parses scene-guess mode with confidence, clue, and 5-item cap', () => {
+    const longClue = `Famous courtroom quote ${'x'.repeat(200)}`;
+    const parsed = parseAiExtractionJson({
+      isMovieRelated: true,
+      matchMode: 'scene-guess',
+      reason: 'Matches classic courtroom dialogue.',
+      titles: [
+        { title: 'A Few Good Men', year: 1992, confidence: 'high', clue: longClue },
+        { title: '12 Angry Men', year: 1957, confidence: 'likely', clue: 'Jury room argument\nwith tension' },
+        { title: 'My Cousin Vinny', year: 1992, confidence: 'possible', clue: 'Courtroom cross-examination' },
+        { title: 'The Verdict', year: 1982, confidence: 'invalid' as string, clue: 'Boston trial drama' },
+        { title: 'Primal Fear', year: 1996, confidence: 'possible', clue: 'Twist courtroom thriller' },
+        { title: 'Michael Clayton', year: 2007, confidence: 'possible', clue: 'Should be capped out' },
+      ],
+    });
+
+    expect(parsed.matchMode).toBe('scene-guess');
+    expect(parsed.titles).toHaveLength(MAX_SCENE_GUESSES);
+    expect(parsed.titles[0]).toEqual({
+      title: 'A Few Good Men',
+      year: 1992,
+      confidence: 'high',
+      clue: longClue.slice(0, 160),
+    });
+    expect(parsed.titles[1]).toEqual({
+      title: '12 Angry Men',
+      year: 1957,
+      confidence: 'likely',
+      clue: 'Jury room argument with tension',
+    });
+    expect(parsed.titles[3]).toEqual({
+      title: 'The Verdict',
+      year: 1982,
+      clue: 'Boston trial drama',
     });
   });
 
@@ -514,6 +559,190 @@ describe('extractMoviesFromImage', () => {
     const result = await extractMoviesFromImage(ai, VALID_PNG);
     expect(result.isMovieRelated).toBe(false);
     expect(result.titles).toEqual([]);
+  });
+
+  it('extractMoviesFromImages combines 2 screenshots and hintText for scene-guess matches', async () => {
+    let visionIndex = 0;
+    let capturedTextPrompt = '';
+    const ai: AiRunner = {
+      run: async (model, input) => {
+        if (model === VISION_MODEL) {
+          visionIndex += 1;
+          return {
+            response:
+              visionIndex === 1
+                ? 'MOVIE_SCENE: Two detectives standing in a rain-soaked alley with flashlights.'
+                : 'MOVIE_SCENE: Yellow cardboard box in an open desert field at sunset.',
+          };
+        }
+        const messages = input.messages as Array<{ role: string; content: string }>;
+        capturedTextPrompt = messages[1]?.content ?? '';
+        return {
+          response: JSON.stringify({
+            isMovieRelated: true,
+            matchMode: 'scene-guess',
+            reason: 'Iconic desert box climax and rainy detective imagery.',
+            titles: [
+              {
+                title: 'Se7en',
+                year: 1995,
+                confidence: 'high',
+                clue: 'Rainy noir detectives and desert box finale',
+              },
+            ],
+          }),
+        };
+      },
+    };
+
+    const result = await extractMoviesFromImages(ai, [VALID_JPEG, VALID_PNG], 'Brad Pitt movie');
+    expect(visionIndex).toBe(2);
+    expect(capturedTextPrompt).toContain('Screenshot 1:');
+    expect(capturedTextPrompt).toContain('Screenshot 2:');
+    expect(capturedTextPrompt).toContain('User clue: Brad Pitt movie');
+    expect(result.isMovieRelated).toBe(true);
+    expect(result.matchMode).toBe('scene-guess');
+    expect(result.titles).toEqual([
+      {
+        title: 'Se7en',
+        year: 1995,
+        confidence: 'high',
+        clue: 'Rainy noir detectives and desert box finale',
+      },
+    ]);
+  });
+
+  it('extractMoviesFromImages returns non-movie when all frames return NOT_MOVIE and no hint', async () => {
+    const ai: AiRunner = {
+      run: async () => ({ response: 'NOT_MOVIE' }),
+    };
+    const result = await extractMoviesFromImages(ai, [VALID_JPEG, VALID_PNG]);
+    expect(result.isMovieRelated).toBe(false);
+    expect(result.matchMode).toBe('explicit');
+    expect(result.titles).toEqual([]);
+  });
+});
+
+describe('classic title ranking', () => {
+  it('picks popular 1995 Se7en with poster/cast over obscure 2016 entry when year is omitted', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('v3.sg.media-imdb.com/suggestion/')) {
+        return new Response(
+          JSON.stringify({
+            d: [
+              {
+                id: 'tt0114369',
+                l: 'Se7en',
+                y: 1995,
+                q: 'feature',
+                qid: 'movie',
+                s: 'Morgan Freeman, Brad Pitt',
+                i: { imageUrl: 'https://m.media-amazon.com/images/M/SEVEN._V1_.jpg' },
+              },
+              {
+                id: 'tt5999999',
+                l: 'Se7en',
+                y: 2016,
+                q: 'feature',
+                qid: 'movie',
+                s: '',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('query.wikidata.org/sparql')) {
+        return new Response(
+          JSON.stringify({
+            results: {
+              bindings: [
+                {
+                  filmLabel: { value: 'Seven' },
+                  duration: { value: '127' },
+                  genres: { value: 'Thriller|Crime' },
+                  directors: { value: 'David Fincher' },
+                  article: { value: 'https://en.wikipedia.org/wiki/Seven_(1995_film)' },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('en.wikipedia.org/api/rest_v1/page/summary/')) {
+        return new Response(
+          JSON.stringify({
+            title: 'Seven (1995 film)',
+            extract: 'Two detectives hunt a serial killer who uses the seven deadly sins.',
+            content_urls: {
+              desktop: { page: 'https://en.wikipedia.org/wiki/Seven_(1995_film)' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const movies = await resolveExtractedTitles([{ title: 'Se7en', year: null }], fetchMock);
+    expect(movies).toHaveLength(1);
+    expect(movies[0].imdbId).toBe('tt0114369');
+    expect(movies[0].year).toBe(1995);
+  });
+});
+
+describe('getCachedReel backwards compatibility', () => {
+  it('reads both legacy JSON array rows and new envelope rows with matchMode and matchMeta', async () => {
+    const mockDb = createMockD1();
+    const movie: MovieDetails = {
+      imdbId: 'tt1375666',
+      title: 'Inception',
+      year: 2010,
+      posterUrl: null,
+      synopsis: 'Dreams within dreams.',
+      genres: ['Sci-Fi'],
+      moods: ['mind-bender'],
+      runtimeMinutes: 148,
+      director: 'Christopher Nolan',
+      cast: 'Leonardo DiCaprio',
+      wikipediaUrl: null,
+    };
+
+    mockDb.reelCache.set('https://www.instagram.com/reel/LEGACY', {
+      url_key: 'https://www.instagram.com/reel/LEGACY',
+      platform: 'instagram',
+      is_movie_related: 1,
+      reason: 'Legacy row',
+      movies_json: JSON.stringify([movie]),
+      created_at: new Date().toISOString(),
+    });
+
+    const legacy = await getCachedReel(mockDb.db, 'https://www.instagram.com/reel/LEGACY');
+    expect(legacy).not.toBeNull();
+    expect(legacy?.movies).toHaveLength(1);
+    expect(legacy?.matchMode).toBe('explicit');
+    expect(legacy?.matchMeta).toBeUndefined();
+
+    await saveCachedReel(mockDb.db, {
+      urlKey: 'https://www.instagram.com/reel/SCENE',
+      platform: 'instagram',
+      isMovieRelated: true,
+      reason: 'Scene guess row',
+      movies: [movie],
+      matchMode: 'scene-guess',
+      matchMeta: {
+        tt1375666: { confidence: 'likely', clue: 'Spinning top dream clue' },
+      },
+    });
+
+    const modern = await getCachedReel(mockDb.db, 'https://www.instagram.com/reel/SCENE');
+    expect(modern).not.toBeNull();
+    expect(modern?.matchMode).toBe('scene-guess');
+    expect(modern?.matchMeta).toEqual({
+      tt1375666: { confidence: 'likely', clue: 'Spinning top dream clue' },
+    });
   });
 });
 
@@ -1041,13 +1270,14 @@ describe('worker/index /api/import/* routes', () => {
 
     const aiRun = vi.fn(async (model: string) => {
       if (model === VISION_MODEL) {
-        return { response: 'Interstellar (2014)' };
+        return { response: 'TEXT_LIST: Interstellar (2014)' };
       }
       return {
         response: JSON.stringify({
           isMovieRelated: true,
+          matchMode: 'explicit',
           reason: 'Detected Interstellar in screenshot.',
-          titles: [{ title: 'Interstellar', year: 2014 }],
+          titles: [{ title: 'Interstellar', year: 2014, confidence: 'high', clue: '' }],
         }),
       };
     });
@@ -1075,7 +1305,97 @@ describe('worker/index /api/import/* routes', () => {
     const body = (await res.json()) as ReelImportResult;
     expect(body.platform).toBe('screenshot');
     expect(body.isMovieRelated).toBe(true);
+    expect(body.matchMode).toBe('explicit');
     expect(body.movies[0].title).toBe('Interstellar');
+
+    // Accept 2 images via imagesBase64
+    const twoRes = await app.request(
+      'https://screenshelf.example/api/import/image',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          imagesBase64: [
+            `data:image/webp;base64,${bytesToBase64(VALID_WEBP)}`,
+            `data:image/png;base64,${bytesToBase64(VALID_PNG)}`,
+          ],
+          note: 'two frames from a reel',
+        }),
+      },
+      env
+    );
+    expect(twoRes.status).toBe(200);
+    const twoBody = (await twoRes.json()) as ReelImportResult;
+    expect(twoBody.isMovieRelated).toBe(true);
+    expect(twoBody.movies[0].title).toBe('Interstellar');
+
+    // Reject 3 images with 400
+    const threeRes = await app.request(
+      'https://screenshelf.example/api/import/image',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          imagesBase64: [
+            `data:image/webp;base64,${bytesToBase64(VALID_WEBP)}`,
+            `data:image/png;base64,${bytesToBase64(VALID_PNG)}`,
+            `data:image/jpeg;base64,${bytesToBase64(VALID_JPEG)}`,
+          ],
+        }),
+      },
+      env
+    );
+    expect(threeRes.status).toBe(400);
+  });
+
+  it('returns matchMode scene-guess and matchMeta for dialogue text via /api/import/text', async () => {
+    const mockDb = createMockD1();
+    vi.stubGlobal('fetch', makeEnrichmentFetch());
+
+    const aiRun = vi.fn(async () => ({
+      response: JSON.stringify({
+        isMovieRelated: true,
+        matchMode: 'scene-guess',
+        reason: 'Matches dream-heist dialogue.',
+        titles: [
+          {
+            title: 'Inception',
+            year: 2010,
+            confidence: 'high',
+            clue: 'Dream extraction quote',
+          },
+        ],
+      }),
+    }));
+
+    const env: Bindings = {
+      DB: mockDb.db,
+      AUTH_SECRET: secret,
+      AI: { run: aiRun } as unknown as Ai,
+    };
+    const { cookie } = await registerAndGetCookie(env);
+
+    const res = await app.request(
+      'https://screenshelf.example/api/import/text',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          text: 'You must not be afraid to dream a little bigger, darling.',
+        }),
+      },
+      env
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ReelImportResult;
+    expect(body.isMovieRelated).toBe(true);
+    expect(body.matchMode).toBe('scene-guess');
+    expect(body.matchMeta).toEqual({
+      tt1375666: {
+        confidence: 'high',
+        clue: 'Dream extraction quote',
+      },
+    });
   });
 
   it('returns 429 when daily import quota is exceeded', async () => {

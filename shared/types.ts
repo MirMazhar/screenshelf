@@ -117,6 +117,14 @@ export type ReelPlatform =
   | 'text'
   | 'screenshot';
 
+export type ReelMatchMode = 'explicit' | 'scene-guess';
+export type MatchConfidence = 'high' | 'likely' | 'possible';
+
+export interface ReelMovieMatchMeta {
+  confidence: MatchConfidence;
+  clue: string;
+}
+
 export interface ReelImportResult {
   status: 'completed';
   isMovieRelated: boolean;
@@ -127,6 +135,8 @@ export interface ReelImportResult {
   movies: MovieDetails[];
   cached: boolean;
   warning?: string;
+  matchMode?: ReelMatchMode;
+  matchMeta?: Record<string, ReelMovieMatchMeta>;
 }
 
 export interface ReelImportPending {

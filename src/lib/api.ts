@@ -289,11 +289,15 @@ export async function importReelTextApi(
 }
 
 export async function importReelImageApi(
-  imageBase64: string,
+  imagesBase64: string | string[],
   note?: string,
   signal?: AbortSignal
 ): Promise<ReelImportResult> {
-  const payload = note ? { imageBase64, note } : { imageBase64 };
+  const trimmedNote = note?.trim();
+  const basePayload = Array.isArray(imagesBase64)
+    ? { imagesBase64 }
+    : { imageBase64: imagesBase64 };
+  const payload = trimmedNote ? { ...basePayload, note: trimmedNote } : basePayload;
   return requestJson<ReelImportResult>(
     '/api/import/image',
     {

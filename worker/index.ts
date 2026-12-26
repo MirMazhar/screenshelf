@@ -10,6 +10,7 @@ import type {
   MovieRecord,
   ReelImportPending,
   ReelImportResult,
+  ReelMovieMatchMeta,
   ReelPlatform,
   SearchApiResponse,
   WatchlistMergeResponse,
@@ -48,18 +49,19 @@ import {
 import {
   DAILY_IMPORT_LIMIT,
   MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_IMPORT,
   MAX_PASTED_TEXT_LENGTH,
   MAX_PENDING_CAPTION_LENGTH,
   MIN_PASTED_TEXT_LENGTH,
   checkAndIncrementDailyQuota,
   decodeAndValidateImageBase64,
   defaultTranscriptProvider,
-  extractMoviesFromImage,
+  extractMoviesFromImages,
   extractMoviesFromText,
   getCachedReel,
   isValidJobId,
   normalizeReelUrl,
-  resolveExtractedTitles,
+  resolveExtractedTitlesWithMeta,
   saveCachedReel,
   signReelJobToken,
   verifyReelJobToken,
@@ -84,7 +86,7 @@ const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const MAX_MOVIE_BODY_BYTES = 64 * 1024;
 const MAX_MERGE_BODY_BYTES = 1024 * 1024;
 const MAX_IMPORT_TEXT_BODY_BYTES = 64 * 1024;
-const MAX_IMPORT_IMAGE_BODY_BYTES = 2_500_000;
+const MAX_IMPORT_IMAGE_BODY_BYTES = 3_800_000;
 const MAX_IMAGE_NOTE_LENGTH = 500;
 
 const textEncoder = new TextEncoder();
@@ -238,8 +240,11 @@ async function runTextExtractionAndResolve(
 ): Promise<ReelImportResult> {
   const extraction = await extractMoviesFromText(ai, text);
   let movies: MovieDetails[] = [];
+  let matchMeta: Record<string, ReelMovieMatchMeta> = {};
   if (extraction.isMovieRelated && extraction.titles.length > 0) {
-    movies = await resolveExtractedTitles(extraction.titles);
+    const resolved = await resolveExtractedTitlesWithMeta(extraction.titles);
+    movies = resolved.movies;
+    matchMeta = resolved.matchMeta;
   }
   const result: ReelImportResult = {
     status: 'completed',
@@ -249,7 +254,11 @@ async function runTextExtractionAndResolve(
     sourceLabel: meta.sourceLabel,
     movies,
     cached: false,
+    matchMode: extraction.matchMode,
   };
+  if (Object.keys(matchMeta).length > 0) {
+    result.matchMeta = matchMeta;
+  }
   if (meta.sourceUrl) {
     result.sourceUrl = meta.sourceUrl;
   }
@@ -272,6 +281,8 @@ async function saveReelCacheBestEffort(
       isMovieRelated: result.isMovieRelated,
       reason: result.reason,
       movies: result.movies,
+      matchMode: result.matchMode,
+      matchMeta: result.matchMeta,
     });
   } catch (error) {
     logEvent({
@@ -1102,14 +1113,45 @@ app.post('/api/import/image', async (c) => {
   }
 
   const payload = parsed.data as Record<string, unknown>;
-  const rawImage = typeof payload.imageBase64 === 'string' ? payload.imageBase64 : '';
-  const imageBytes = decodeAndValidateImageBase64(rawImage);
-  if (!imageBytes) {
-    return jsonError(
-      c,
-      400,
-      `Please upload a valid JPEG, PNG, or WebP screenshot (max ${(MAX_IMAGE_BYTES / 1_000_000).toFixed(1)} MB).`
-    );
+  const imageBytesList: Uint8Array[] = [];
+
+  if ('imagesBase64' in payload && payload.imagesBase64 !== undefined) {
+    if (!Array.isArray(payload.imagesBase64) || payload.imagesBase64.length === 0) {
+      return jsonError(
+        c,
+        400,
+        `Please upload 1 to ${MAX_IMAGES_PER_IMPORT} valid JPEG, PNG, or WebP screenshots.`
+      );
+    }
+    if (payload.imagesBase64.length > MAX_IMAGES_PER_IMPORT) {
+      return jsonError(
+        c,
+        400,
+        `You can upload at most ${MAX_IMAGES_PER_IMPORT} screenshots per import.`
+      );
+    }
+    for (const entry of payload.imagesBase64) {
+      const decoded = typeof entry === 'string' ? decodeAndValidateImageBase64(entry) : null;
+      if (!decoded) {
+        return jsonError(
+          c,
+          400,
+          `Please upload valid JPEG, PNG, or WebP screenshots (max ${(MAX_IMAGE_BYTES / 1_000_000).toFixed(1)} MB each).`
+        );
+      }
+      imageBytesList.push(decoded);
+    }
+  } else {
+    const rawImage = typeof payload.imageBase64 === 'string' ? payload.imageBase64 : '';
+    const imageBytes = decodeAndValidateImageBase64(rawImage);
+    if (!imageBytes) {
+      return jsonError(
+        c,
+        400,
+        `Please upload a valid JPEG, PNG, or WebP screenshot (max ${(MAX_IMAGE_BYTES / 1_000_000).toFixed(1)} MB).`
+      );
+    }
+    imageBytesList.push(imageBytes);
   }
 
   const note =
@@ -1132,10 +1174,13 @@ app.post('/api/import/image', async (c) => {
   }
 
   try {
-    const extraction = await extractMoviesFromImage(toAiRunner(ai), imageBytes, note);
+    const extraction = await extractMoviesFromImages(toAiRunner(ai), imageBytesList, note);
     let movies: MovieDetails[] = [];
+    let matchMeta: Record<string, ReelMovieMatchMeta> = {};
     if (extraction.isMovieRelated && extraction.titles.length > 0) {
-      movies = await resolveExtractedTitles(extraction.titles);
+      const resolved = await resolveExtractedTitlesWithMeta(extraction.titles);
+      movies = resolved.movies;
+      matchMeta = resolved.matchMeta;
     }
     const result: ReelImportResult = {
       status: 'completed',
@@ -1145,7 +1190,11 @@ app.post('/api/import/image', async (c) => {
       sourceLabel: 'Screenshot',
       movies,
       cached: false,
+      matchMode: extraction.matchMode,
     };
+    if (Object.keys(matchMeta).length > 0) {
+      result.matchMeta = matchMeta;
+    }
     return c.json(result, 200);
   } catch (error) {
     logEvent({

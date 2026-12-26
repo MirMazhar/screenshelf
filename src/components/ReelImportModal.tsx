@@ -1,4 +1,4 @@
-import { Check, FileText, Image as ImageIcon, Link2, Loader2, Upload, X } from 'lucide-react';
+import { Check, ExternalLink, FileText, Image as ImageIcon, Link2, Loader2, Plus, Upload, X } from 'lucide-react';
 import { type DragEvent, type FormEvent, type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react';
 import type { MovieDetails, MovieRecord, ReelImportResult } from '../../shared/types.ts';
 import { extractSocialVideoUrl } from '../hooks/usePwa.ts';
@@ -21,6 +21,28 @@ const MAX_TEXT_LENGTH = 8000;
 const POLL_INTERVAL_MS = 2500;
 const MAX_POLLS = 24;
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg,image/png,image/webp';
+const ALLOWED_IMAGE_MIME_SET = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_SHOTS = 2;
+
+const CONFIDENCE_LABELS = {
+  high: 'High match',
+  likely: 'Likely',
+  possible: 'Possible',
+} as const;
+
+interface SelectedShot {
+  id: string;
+  file: File;
+  previewUrl: string;
+}
+
+let shotCounter = 0;
+
+function createShotId(): string {
+  shotCounter += 1;
+  return `shot-${Date.now()}-${shotCounter}`;
+}
 
 interface ReelImportModalProps {
   isOpen: boolean;
@@ -93,8 +115,7 @@ export function ReelImportModal({
   const [activeTab, setActiveTab] = useState<ImportTab>('link');
   const [urlInput, setUrlInput] = useState('');
   const [textInput, setTextInput] = useState('');
-  const [imageFile, setImageFile] = useState<File | null>(null);
-  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+  const [shots, setShots] = useState<SelectedShot[]>([]);
   const [imageNote, setImageNote] = useState('');
   const [dragActive, setDragActive] = useState(false);
 
@@ -113,7 +134,7 @@ export function ReelImportModal({
   const abortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const tabFocusTimerRef = useRef<number | null>(null);
-  const imagePreviewUrlRef = useRef<string | null>(null);
+  const shotPreviewUrlsRef = useRef<Set<string>>(new Set());
   const lastAutoSubmittedSeedRef = useRef<string | null>(null);
 
   const onCloseRef = useRef(onClose);
@@ -158,24 +179,47 @@ export function ReelImportModal({
     }
   }, []);
 
-  const revokePreviewUrl = useCallback(() => {
-    if (imagePreviewUrlRef.current) {
-      URL.revokeObjectURL(imagePreviewUrlRef.current);
-      imagePreviewUrlRef.current = null;
+  const revokePreviewUrl = useCallback((url: string) => {
+    if (shotPreviewUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      shotPreviewUrlsRef.current.delete(url);
     }
   }, []);
 
-  const clearSelectedImage = useCallback(() => {
-    setImageFile(null);
-    revokePreviewUrl();
-    setImagePreviewUrl(null);
+  const revokeAllPreviewUrls = useCallback(() => {
+    shotPreviewUrlsRef.current.forEach((url) => {
+      URL.revokeObjectURL(url);
+    });
+    shotPreviewUrlsRef.current.clear();
+  }, []);
+
+  const clearSelectedImages = useCallback(() => {
+    revokeAllPreviewUrls();
+    setShots([]);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, [revokePreviewUrl]);
+  }, [revokeAllPreviewUrls]);
+
+  const removeShotById = useCallback(
+    (shotId: string) => {
+      setShots((prev) => {
+        const target = prev.find((shot) => shot.id === shotId);
+        if (target) {
+          revokePreviewUrl(target.previewUrl);
+        }
+        return prev.filter((shot) => shot.id !== shotId);
+      });
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    },
+    [revokePreviewUrl]
+  );
 
   const handleCompletedResult = useCallback((res: ReelImportResult) => {
-    const shouldAutoAdd = autoAddRef.current;
+    const isSceneGuess = res.matchMode === 'scene-guess';
+    const shouldAutoAdd = !isSceneGuess && autoAddRef.current;
     const duplicateFlags = res.movies.map((m) =>
       Boolean(findDuplicate(moviesRef.current, { imdbId: m.imdbId, title: m.title, year: m.year }))
     );
@@ -193,11 +237,13 @@ export function ReelImportModal({
     }
 
     const nextSelected = new Set<string>();
-    res.movies.forEach((movie, idx) => {
-      if (!duplicateFlags[idx]) {
-        nextSelected.add(getResultItemKey(movie, idx));
-      }
-    });
+    if (!isSceneGuess) {
+      res.movies.forEach((movie, idx) => {
+        if (!duplicateFlags[idx]) {
+          nextSelected.add(getResultItemKey(movie, idx));
+        }
+      });
+    }
     setSelectedKeys(nextSelected);
     setPhase('results');
     setStepLabel('');
@@ -313,8 +359,8 @@ export function ReelImportModal({
   }, [cancelInFlight, handleCompletedResult, handleRequestError, textInput, urlInput]);
 
   const runImageImport = useCallback(async () => {
-    if (!imageFile) {
-      setErrorMessage('Choose a screenshot image first.');
+    if (shots.length === 0) {
+      setErrorMessage('Choose 1 or 2 screenshot images first.');
       setPhase('error');
       return;
     }
@@ -326,15 +372,18 @@ export function ReelImportModal({
     setErrorMessage(null);
     setResult(null);
     setPhase('loading');
-    setStepLabel('Compressing screenshot…');
+    setStepLabel(shots.length === 2 ? 'Compressing screenshots…' : 'Compressing screenshot…');
 
     try {
-      const dataUrl = await compressScreenshotToDataUrl(imageFile);
+      const maxDimension = shots.length >= 2 ? 1024 : 1280;
+      const dataUrls = await Promise.all(
+        shots.map((shot) => compressScreenshotToDataUrl(shot.file, maxDimension))
+      );
       if (controller.signal.aborted) return;
 
-      setStepLabel('Reading screenshot…');
+      setStepLabel('Analyzing scene & clues…');
       const res = await importReelImageApi(
-        dataUrl,
+        dataUrls,
         imageNote.trim() || undefined,
         controller.signal
       );
@@ -344,9 +393,9 @@ export function ReelImportModal({
     } catch (err) {
       if (controller.signal.aborted) return;
       abortRef.current = null;
-      handleRequestError(err, 'Could not read this screenshot right now.');
+      handleRequestError(err, 'Could not read these screenshots right now.');
     }
-  }, [cancelInFlight, handleCompletedResult, handleRequestError, imageFile, imageNote]);
+  }, [cancelInFlight, handleCompletedResult, handleRequestError, imageNote, shots]);
 
   // Modal lifecycle: reset state, manage focus, scroll lock, Escape close, and cleanup
   useEffect(() => {
@@ -369,9 +418,7 @@ export function ReelImportModal({
     setSelectedKeys(new Set());
     setAutoAddEnabled(loadAutoImportPref());
     setAutoAddedCount(0);
-    setImageFile(null);
-    revokePreviewUrl();
-    setImagePreviewUrl(null);
+    clearSelectedImages();
 
     lastFocusedRef.current = document.activeElement as HTMLElement | null;
     const prevOverflow = document.body.style.overflow;
@@ -399,10 +446,10 @@ export function ReelImportModal({
       cancelInFlight();
       document.body.style.overflow = prevOverflow;
       document.removeEventListener('keydown', handleKeyDown);
-      revokePreviewUrl();
+      revokeAllPreviewUrls();
       lastFocusedRef.current?.focus();
     };
-  }, [cancelInFlight, isOpen, revokePreviewUrl, seedUrl]);
+  }, [cancelInFlight, clearSelectedImages, isOpen, revokeAllPreviewUrls, seedUrl]);
 
   // Auto-submit once per distinct seedUrl while the modal is open
   useEffect(() => {
@@ -440,32 +487,60 @@ export function ReelImportModal({
     setErrorMessage(null);
   };
 
-  const handleFileSelected = (file: File | undefined | null) => {
-    if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setErrorMessage('Choose a JPG, PNG, or WebP screenshot.');
+  const handleFilesSelected = (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList || fileList.length === 0) return;
+
+    const incoming = Array.from(fileList);
+    const availableSlots = MAX_SHOTS - shots.length;
+    if (availableSlots <= 0) {
+      setErrorMessage('You can upload up to 2 screenshots. Remove one to add another.');
       setPhase('error');
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      setErrorMessage('This screenshot is too large (max 10 MB).');
-      setPhase('error');
-      return;
+
+    const accepted: SelectedShot[] = [];
+    for (const file of incoming.slice(0, availableSlots)) {
+      if (!ALLOWED_IMAGE_MIME_SET.has(file.type)) {
+        setErrorMessage('Choose a JPG, PNG, or WebP screenshot.');
+        setPhase('error');
+        continue;
+      }
+      if (file.size <= 0) {
+        setErrorMessage('One of the selected image files appears to be empty.');
+        setPhase('error');
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setErrorMessage('This screenshot is too large (max 10 MB).');
+        setPhase('error');
+        continue;
+      }
+
+      const previewUrl = URL.createObjectURL(file);
+      shotPreviewUrlsRef.current.add(previewUrl);
+      accepted.push({
+        id: createShotId(),
+        file,
+        previewUrl,
+      });
     }
-    setErrorMessage(null);
-    if (phase === 'error') setPhase('idle');
-    setImageFile(file);
-    revokePreviewUrl();
-    const nextUrl = URL.createObjectURL(file);
-    imagePreviewUrlRef.current = nextUrl;
-    setImagePreviewUrl(nextUrl);
+
+    if (accepted.length > 0) {
+      setErrorMessage(null);
+      if (phase === 'error') setPhase('idle');
+      setShots((prev) => [...prev, ...accepted].slice(0, MAX_SHOTS));
+    }
+
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragActive(false);
-    const droppedFile = event.dataTransfer.files?.[0];
-    handleFileSelected(droppedFile);
+    handleFilesSelected(event.dataTransfer.files);
   };
 
   const handleToggleAutoAdd = (checked: boolean) => {
@@ -525,6 +600,7 @@ export function ReelImportModal({
   const isLoading = phase === 'loading';
   const showResults = phase === 'results' && result !== null;
   const showAutoAdded = phase === 'auto-added' && result !== null;
+  const isSceneGuess = result?.matchMode === 'scene-guess';
 
   const resultRows = result
     ? result.movies.map((movie, index) => {
@@ -604,7 +680,7 @@ export function ReelImportModal({
               onClick={() => switchTab('image')}
             >
               <ImageIcon size={15} aria-hidden="true" />
-              <span>Screenshot</span>
+              <span>Scene / Shot</span>
             </button>
           </div>
 
@@ -683,14 +759,29 @@ export function ReelImportModal({
           {showResults && result.isMovieRelated && result.movies.length > 0 && (
             <>
               <div className="reel-result-head">
-                <div>
-                  <span className="reel-result-count">
-                    Found {result.movies.length} {result.movies.length === 1 ? 'title' : 'titles'}
-                  </span>
-                  <span className="meta-dot" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="reel-result-source">{result.sourceLabel}</span>
+                <div className="reel-result-head-text">
+                  <div className="reel-result-title-line">
+                    {isSceneGuess ? (
+                      <span className="reel-result-count">
+                        Scene Detective · {result.movies.length}{' '}
+                        {result.movies.length === 1 ? 'possible match' : 'possible matches'}
+                      </span>
+                    ) : (
+                      <>
+                        <span className="reel-result-count">
+                          Found {result.movies.length}{' '}
+                          {result.movies.length === 1 ? 'title' : 'titles'}
+                        </span>
+                        <span className="meta-dot" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="reel-result-source">{result.sourceLabel}</span>
+                      </>
+                    )}
+                  </div>
+                  {isSceneGuess && result.reason && (
+                    <p className="reel-result-sub">{result.reason}</p>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -706,10 +797,14 @@ export function ReelImportModal({
 
               {result.warning && <p className="reel-warning">{result.warning}</p>}
 
-              <ul className="reel-checklist" aria-label="Detected movies and series">
+              <ul
+                className="reel-checklist"
+                aria-label={isSceneGuess ? 'Possible movie matches' : 'Detected movies and series'}
+              >
                 {resultRows.map(({ movie, key, duplicate }) => {
                   const isChecked = !duplicate && selectedKeys.has(key);
                   const primaryGenre = movie.genres[0] ?? 'Other';
+                  const meta = isSceneGuess && movie.imdbId ? result.matchMeta?.[movie.imdbId] : undefined;
 
                   return (
                     <li key={key}>
@@ -733,7 +828,14 @@ export function ReelImportModal({
                           />
                         </div>
                         <div className="reel-check-meta">
-                          <div className="reel-check-title">{movie.title}</div>
+                          <div className="reel-check-title-row">
+                            <span className="reel-check-title">{movie.title}</span>
+                            {meta && (
+                              <span className={`scene-badge scene-badge--${meta.confidence}`}>
+                                {CONFIDENCE_LABELS[meta.confidence]}
+                              </span>
+                            )}
+                          </div>
                           <div className="reel-check-sub">
                             {movie.year != null && (
                               <>
@@ -745,6 +847,12 @@ export function ReelImportModal({
                             )}
                             <span>{primaryGenre}</span>
                           </div>
+                          {isSceneGuess && movie.cast && (
+                            <div className="reel-check-cast">{movie.cast}</div>
+                          )}
+                          {isSceneGuess && meta?.clue && (
+                            <div className="reel-check-clue">{meta.clue}</div>
+                          )}
                         </div>
                         {duplicate && (
                           <span className="reel-check-badge">Already saved</span>
@@ -754,6 +862,21 @@ export function ReelImportModal({
                   );
                 })}
               </ul>
+
+              {isSceneGuess && (
+                <p className="reel-lens-hint">
+                  Not here? Try{' '}
+                  <a
+                    href="https://lens.google.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="reel-lens-link"
+                  >
+                    <span>Google Lens</span>
+                    <ExternalLink size={13} aria-hidden="true" />
+                  </a>
+                </p>
+              )}
             </>
           )}
 
@@ -845,7 +968,7 @@ export function ReelImportModal({
                           setPhase('idle');
                         }
                       }}
-                      placeholder="Paste an Instagram caption, comment list, or friend's message…"
+                      placeholder="Paste an Instagram caption, comment list, dialogue quote, or scene description…"
                       required
                     />
                     <div className="reel-char-row">
@@ -867,70 +990,78 @@ export function ReelImportModal({
                   onSubmit={handleImageSubmit}
                   noValidate
                 >
-                  <div
-                    className="reel-dropzone"
-                    data-drag-active={dragActive ? 'true' : 'false'}
-                    onDragOver={(event) => {
-                      event.preventDefault();
-                      setDragActive(true);
-                    }}
-                    onDragLeave={() => setDragActive(false)}
-                    onDrop={handleDrop}
-                  >
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept={ACCEPTED_IMAGE_TYPES}
-                      className="reel-file-input"
-                      aria-label="Choose a screenshot image"
-                      onChange={(event) => handleFileSelected(event.target.files?.[0])}
-                    />
+                  <div className="field">
+                    <div
+                      className="reel-dropzone"
+                      data-drag-active={dragActive ? 'true' : 'false'}
+                      onDragOver={(event) => {
+                        event.preventDefault();
+                        setDragActive(true);
+                      }}
+                      onDragLeave={() => setDragActive(false)}
+                      onDrop={handleDrop}
+                    >
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        accept={ACCEPTED_IMAGE_TYPES}
+                        className="reel-file-input"
+                        aria-label="Choose 1 or 2 screenshot images"
+                        onChange={(event) => handleFilesSelected(event.target.files)}
+                      />
 
-                    {imagePreviewUrl && imageFile ? (
-                      <div className="reel-preview-wrap">
-                        <img
-                          src={imagePreviewUrl}
-                          alt="Selected screenshot preview"
-                          className="reel-preview-img"
-                        />
-                        <div className="reel-preview-meta">
-                          <span className="reel-preview-name">{imageFile.name}</span>
-                          <div className="reel-preview-actions">
+                      {shots.length > 0 ? (
+                        <div className="reel-shot-grid">
+                          {shots.map((shot, idx) => (
+                            <div key={shot.id} className="reel-shot-thumb">
+                              <img
+                                src={shot.previewUrl}
+                                alt={`Screenshot ${idx + 1} preview`}
+                              />
+                              <button
+                                type="button"
+                                className="reel-shot-remove"
+                                onClick={() => removeShotById(shot.id)}
+                                aria-label={`Remove screenshot ${idx + 1}`}
+                              >
+                                <X size={13} aria-hidden="true" />
+                              </button>
+                            </div>
+                          ))}
+                          {shots.length < MAX_SHOTS && (
                             <button
                               type="button"
-                              className="text-action-btn"
+                              className="reel-shot-add"
                               onClick={() => fileInputRef.current?.click()}
                             >
-                              Replace
+                              <Plus size={18} aria-hidden="true" />
+                              <span>Add 2nd shot</span>
                             </button>
-                            <button
-                              type="button"
-                              className="text-action-btn"
-                              onClick={clearSelectedImage}
-                            >
-                              Remove
-                            </button>
-                          </div>
+                          )}
                         </div>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="reel-dropzone-empty"
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <Upload size={20} aria-hidden="true" />
-                        <span className="reel-dropzone-title">
-                          Drop a screenshot or tap to browse
-                        </span>
-                        <span className="field-hint">JPG, PNG, or WebP up to 10 MB</span>
-                      </button>
-                    )}
+                      ) : (
+                        <button
+                          type="button"
+                          className="reel-dropzone-empty"
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <Upload size={20} aria-hidden="true" />
+                          <span className="reel-dropzone-title">
+                            Drop 1–2 screenshots or tap to browse
+                          </span>
+                          <span className="field-hint">JPG, PNG, or WebP up to 10 MB each</span>
+                        </button>
+                      )}
+                    </div>
+                    <p className="field-hint">
+                      Upload 1–2 screenshots of a movie list or a mystery scene.
+                    </p>
                   </div>
 
                   <div className="field">
                     <label htmlFor="reel-image-note" className="field-label">
-                      Note <span className="field-optional">(optional)</span>
+                      Clue <span className="field-optional">(optional)</span>
                     </label>
                     <input
                       id="reel-image-note"
@@ -939,7 +1070,7 @@ export function ReelImportModal({
                       maxLength={160}
                       value={imageNote}
                       onChange={(event) => setImageNote(event.target.value)}
-                      placeholder="e.g. from @filmclub reel"
+                      placeholder="Actor, language, quote, or vibe (e.g. Korean thriller, elevator scene)…"
                     />
                   </div>
                 </form>
@@ -958,14 +1089,18 @@ export function ReelImportModal({
             </>
           ) : showResults && result.isMovieRelated && result.movies.length > 0 ? (
             <>
-              <label className="reel-auto-toggle">
-                <input
-                  type="checkbox"
-                  checked={autoAddEnabled}
-                  onChange={(event) => handleToggleAutoAdd(event.target.checked)}
-                />
-                <span>Auto-add next time</span>
-              </label>
+              {isSceneGuess ? (
+                <span />
+              ) : (
+                <label className="reel-auto-toggle">
+                  <input
+                    type="checkbox"
+                    checked={autoAddEnabled}
+                    onChange={(event) => handleToggleAutoAdd(event.target.checked)}
+                  />
+                  <span>Auto-add next time</span>
+                </label>
+              )}
               <div className="reel-footer-actions">
                 <button type="button" className="btn btn--secondary" onClick={onClose}>
                   {newRowsCount === 0 ? 'Close' : 'Cancel'}
@@ -981,7 +1116,9 @@ export function ReelImportModal({
                     disabled={selectedNewCount === 0}
                     onClick={handleConfirmAdd}
                   >
-                    Add {selectedNewCount} to Shelf
+                    {isSceneGuess && selectedNewCount === 0
+                      ? 'Select matches to add'
+                      : `Add ${selectedNewCount} to Shelf`}
                   </button>
                 )}
               </div>
@@ -1023,9 +1160,9 @@ export function ReelImportModal({
                   type="submit"
                   form="reel-image-form"
                   className="btn btn--primary"
-                  disabled={!imageFile}
+                  disabled={shots.length === 0}
                 >
-                  Read Screenshot
+                  Identify Movies
                 </button>
               )}
             </>
