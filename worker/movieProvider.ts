@@ -727,6 +727,7 @@ export async function lookupMovieDetailsByTitle(
   }
   const year = parseValidYear(params.year ?? null);
   const tmdbApiKey = params.tmdbApiKey?.trim() || '';
+  let tmdbFailed = false;
 
   if (tmdbApiKey) {
     try {
@@ -751,7 +752,7 @@ export async function lookupMovieDetailsByTitle(
         };
       }
     } catch {
-      // Fall back to searchMovies below.
+      tmdbFailed = true;
     }
   }
 
@@ -798,7 +799,7 @@ export async function lookupMovieDetailsByTitle(
       posterUrl: best.posterUrl,
       cast: best.cast,
       kind: params.kind ?? best.kind,
-      tmdbApiKey: params.tmdbApiKey,
+      tmdbApiKey: tmdbFailed ? undefined : params.tmdbApiKey,
     },
     fetchImpl
   );

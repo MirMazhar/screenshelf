@@ -369,13 +369,21 @@ export function App() {
           return false;
         }
 
-        const latest = moviesRef.current.find((m) => m.id === movieId);
-        if (!latest) return false;
-        const updated = mergeEnrichedMovie(latest, details);
-        setMovies((prev) => prev.map((m) => (m.id === movieId ? updated : m)));
-        syncUpsertMovie(updated);
+        let updated: MovieRecord | null = null;
+        setMovies((prev) => {
+          const next = prev.map((m) => {
+            if (m.id !== movieId) return m;
+            updated = mergeEnrichedMovie(m, details);
+            return updated;
+          });
+          moviesRef.current = next;
+          return next;
+        });
+        if (!updated) return false;
+        const saved: MovieRecord = updated;
+        syncUpsertMovie(saved);
         if (options.refresh && !options.silent) {
-          showToast(`Updated details for “${updated.title}”.`);
+          showToast(`Updated details for “${saved.title}”.`);
         }
         return true;
       } catch (err) {

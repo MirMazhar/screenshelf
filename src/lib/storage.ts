@@ -195,8 +195,8 @@ function sanitizeTrailerUrl(value: unknown): string | null | undefined {
 function sanitizeSeasonCount(value: unknown): number | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 200) {
-    return Math.round(value);
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 200) {
+    return value;
   }
   return undefined;
 }
@@ -269,10 +269,9 @@ export function mergeEnrichedMovie(existing: MovieRecord, details: MovieDetails)
       : ['Other'];
   const moods = deriveMoods(genres);
 
-  const safeTrailer =
-    details.trailerUrl !== undefined
-      ? sanitizeTrailerUrl(details.trailerUrl) ?? null
-      : (existing.trailerUrl ?? null);
+  const incomingTrailer =
+    details.trailerUrl !== undefined ? sanitizeTrailerUrl(details.trailerUrl) : undefined;
+  const incomingSeasonCount = sanitizeSeasonCount(details.seasonCount);
 
   return {
     ...existing,
@@ -286,9 +285,8 @@ export function mergeEnrichedMovie(existing: MovieRecord, details: MovieDetails)
     cast: existing.cast || details.cast || undefined,
     wikipediaUrl: existing.wikipediaUrl ?? details.wikipediaUrl ?? null,
     mediaType: details.mediaType ?? existing.mediaType ?? 'movie',
-    trailerUrl: safeTrailer,
-    seasonCount:
-      details.seasonCount !== undefined ? details.seasonCount : (existing.seasonCount ?? null),
+    trailerUrl: incomingTrailer ?? existing.trailerUrl ?? null,
+    seasonCount: incomingSeasonCount ?? existing.seasonCount ?? null,
   };
 }
 

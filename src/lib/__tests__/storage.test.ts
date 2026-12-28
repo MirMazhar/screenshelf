@@ -162,4 +162,47 @@ describe('src/lib/storage metadata persistence & merge', () => {
     expect(merged.moods).toEqual(['feel-good', 'deep-moving', 'late-night']);
     expect(merged.runtimeMinutes).toBe(106);
   });
+
+  it('mergeEnrichedMovie preserves existing trailerUrl and seasonCount when fallback returns null', () => {
+    const existing: MovieRecord = {
+      id: 'series-keep',
+      imdbId: 'tt0903747',
+      title: 'Breaking Bad',
+      year: 2008,
+      posterUrl: null,
+      synopsis: 'A chemistry teacher turns to manufacturing.',
+      genres: ['Drama', 'Crime'],
+      moods: ['edge-of-seat', 'deep-moving'],
+      runtimeMinutes: 56,
+      mediaType: 'series',
+      trailerUrl: 'https://www.youtube.com/watch?v=VFkjBy2b50Q',
+      seasonCount: 5,
+      watched: false,
+      addedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const fallbackDetails: MovieDetails = {
+      imdbId: 'tt0903747',
+      title: 'Breaking Bad',
+      year: 2008,
+      posterUrl: null,
+      synopsis: '',
+      genres: ['Drama'],
+      moods: ['deep-moving'],
+      runtimeMinutes: null,
+      director: null,
+      cast: '',
+      wikipediaUrl: 'https://en.wikipedia.org/wiki/Breaking_Bad',
+      mediaType: 'series',
+      trailerUrl: null,
+      seasonCount: null,
+    };
+
+    const merged = mergeEnrichedMovie(existing, fallbackDetails);
+    expect(merged.trailerUrl).toBe('https://www.youtube.com/watch?v=VFkjBy2b50Q');
+    expect(merged.seasonCount).toBe(5);
+    expect(merged.runtimeMinutes).toBe(56);
+    expect(merged.synopsis).toBe('A chemistry teacher turns to manufacturing.');
+    expect(merged.wikipediaUrl).toBe('https://en.wikipedia.org/wiki/Breaking_Bad');
+  });
 });

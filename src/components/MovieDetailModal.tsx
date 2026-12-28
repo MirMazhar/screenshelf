@@ -1,6 +1,7 @@
 import { Check, ExternalLink, Play, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import {
+  buildCanonicalYouTubeUrl,
   buildYouTubeEmbedUrl,
   buildYouTubeThumbnailUrl,
   buildYouTubeTrailerSearchUrl,
@@ -47,7 +48,7 @@ export function MovieDetailModal({
 }: MovieDetailModalProps) {
   const [noteDraft, setNoteDraft] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const [playingTrailer, setPlayingTrailer] = useState(false);
+  const [playingTrailerMovieId, setPlayingTrailerMovieId] = useState<string | null>(null);
 
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
@@ -64,7 +65,7 @@ export function MovieDetailModal({
   }, [movie?.id, movie?.sourceNote]);
 
   useEffect(() => {
-    setPlayingTrailer(false);
+    setPlayingTrailerMovieId(null);
   }, [movie?.id]);
 
   useEffect(() => {
@@ -99,7 +100,8 @@ export function MovieDetailModal({
   const isSeries = movie.mediaType === 'series';
   const durationLabel = formatDurationSummary(movie, 'detail');
   const trailerVideoId = extractYouTubeId(movie.trailerUrl);
-  const safeTrailerWatchUrl = getSafeExternalUrl(movie.trailerUrl);
+  const safeTrailerWatchUrl = trailerVideoId ? buildCanonicalYouTubeUrl(trailerVideoId) : null;
+  const isPlayingTrailer = playingTrailerMovieId === movie.id && trailerVideoId !== null;
   const trailerSearchUrl = buildYouTubeTrailerSearchUrl(movie.title, movie.year);
   const safeWikiUrl = getSafeExternalUrl(movie.wikipediaUrl);
   const derivedMoodIds = deriveMoods(movie.genres);
@@ -257,8 +259,9 @@ export function MovieDetailModal({
             {trailerVideoId ? (
               <>
                 <div className="trailer-box">
-                  {playingTrailer ? (
+                  {isPlayingTrailer ? (
                     <iframe
+                      key={`${movie.id}:${trailerVideoId}`}
                       className="trailer-iframe"
                       src={buildYouTubeEmbedUrl(trailerVideoId)}
                       title={`${movie.title} trailer`}
@@ -269,7 +272,7 @@ export function MovieDetailModal({
                     <button
                       type="button"
                       className="trailer-poster-btn"
-                      onClick={() => setPlayingTrailer(true)}
+                      onClick={() => setPlayingTrailerMovieId(movie.id)}
                       aria-label={`Play ${movie.title} trailer`}
                     >
                       <img

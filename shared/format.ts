@@ -99,11 +99,19 @@ export function buildCanonicalYouTubeUrl(videoId: string): string | null {
 }
 
 export function buildYouTubeThumbnailUrl(videoId: string): string {
-  return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const trimmed = videoId.trim();
+  if (!YOUTUBE_ID_PATTERN.test(trimmed)) {
+    throw new Error('Invalid YouTube video ID');
+  }
+  return `https://i.ytimg.com/vi/${trimmed}/hqdefault.jpg`;
 }
 
 export function buildYouTubeEmbedUrl(videoId: string): string {
-  return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0`;
+  const trimmed = videoId.trim();
+  if (!YOUTUBE_ID_PATTERN.test(trimmed)) {
+    throw new Error('Invalid YouTube video ID');
+  }
+  return `https://www.youtube-nocookie.com/embed/${trimmed}?autoplay=1&rel=0`;
 }
 
 export function buildYouTubeTrailerSearchUrl(title: string, year?: number | null): string {
