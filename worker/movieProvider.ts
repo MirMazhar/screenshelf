@@ -6,7 +6,8 @@ import {
   resizeImdbPoster,
   trimSynopsis,
 } from '../shared/genres';
-import type { CanonicalGenre, MovieDetails, SearchCandidate } from '../shared/types';
+import type { CanonicalGenre, MediaType, MovieDetails, SearchCandidate } from '../shared/types';
+import { fetchTmdbByImdbId, fetchTmdbByTitle } from './tmdbProvider';
 
 export type FetchLike = typeof fetch;
 
@@ -34,6 +35,18 @@ export interface MovieDetailsParams {
   year?: number | null;
   posterUrl?: string | null;
   cast?: string;
+  kind?: SearchCandidate['kind'];
+  tmdbApiKey?: string;
+}
+
+function inferMediaTypeFromText(text: string, kind?: SearchCandidate['kind']): MediaType {
+  if (kind === 'series') {
+    return 'series';
+  }
+  if (/\b(?:television|tv|web|anime|limited)\s+(?:mini)?series\b/i.test(text)) {
+    return 'series';
+  }
+  return 'movie';
 }
 
 const USER_AGENT = 'ScreenShelf/1.0 (https://github.com/MirMazhar/screenshelf; open-source-watchlist-pwa)';
@@ -516,6 +529,7 @@ export async function fetchMovieDetails(
   const providedYear = parseValidYear(params.year ?? null);
   const providedPoster = sanitizePosterUrl(params.posterUrl);
   const providedCast = params.cast?.trim() ?? '';
+  const tmdbApiKey = params.tmdbApiKey?.trim() || '';
 
   if (imdbId.startsWith('wiki:')) {
     const slug = decodeWikiSlug(imdbId);
@@ -528,9 +542,8 @@ export async function fetchMovieDetails(
     }
 
     const extract = summary.extract ?? '';
-    const genres = extractGenresFromText(extract);
-    const moods = deriveMoods(genres);
-    const posterUrl =
+    let genres = extractGenresFromText(extract);
+    let posterUrl =
       providedPoster ??
       sanitizePosterUrl(summary.originalimage?.source) ??
       sanitizePosterUrl(summary.thumbnail?.source);
@@ -540,23 +553,86 @@ export async function fetchMovieDetails(
       sanitizeHttpUrl(summary.content_urls?.desktop?.page) ??
       `https://en.wikipedia.org/wiki/${encodedSlug}`;
 
+    let synopsis = trimSynopsis(extract);
+    let runtimeMinutes: number | null = null;
+    let director: string | null = null;
+    let cast = providedCast;
+    let mediaType: MediaType = inferMediaTypeFromText(extract, params.kind);
+    let trailerUrl: string | null = null;
+    let seasonCount: number | null = null;
+
+    if (tmdbApiKey && title) {
+      try {
+        const tmdb = await fetchTmdbByTitle(title, year, tmdbApiKey, params.kind, fetchImpl);
+        if (tmdb) {
+          if (tmdb.synopsis) {
+            synopsis = tmdb.synopsis;
+          }
+          if (genres.length === 1 && genres[0] === 'Other' && tmdb.genres.length > 0) {
+            genres = tmdb.genres;
+          }
+          posterUrl = providedPoster ?? tmdb.posterUrl ?? posterUrl;
+          runtimeMinutes = tmdb.runtimeMinutes;
+          director = tmdb.director;
+          cast = providedCast || tmdb.cast;
+          mediaType = tmdb.mediaType;
+          trailerUrl = tmdb.trailerUrl;
+          seasonCount = tmdb.seasonCount;
+        }
+      } catch {
+        // Keep Wikipedia details if TMDB lookup fails.
+      }
+    }
+
+    const moods = deriveMoods(genres);
+
     return {
       imdbId,
       title,
       year,
       posterUrl,
-      synopsis: trimSynopsis(extract),
+      synopsis,
       genres,
       moods,
-      runtimeMinutes: null,
-      director: null,
-      cast: providedCast,
+      runtimeMinutes,
+      director,
+      cast,
       wikipediaUrl,
+      mediaType,
+      trailerUrl,
+      seasonCount,
     };
   }
 
   if (!isValidImdbId(imdbId)) {
     throw new ValidationError('Invalid IMDb ID format');
+  }
+
+  if (tmdbApiKey) {
+    try {
+      const tmdb = await fetchTmdbByImdbId(imdbId, tmdbApiKey, params.kind, fetchImpl);
+      if (tmdb) {
+        const genres = tmdb.genres.length > 0 ? tmdb.genres : (['Other'] as CanonicalGenre[]);
+        return {
+          imdbId,
+          title: providedTitle || tmdb.title || imdbId,
+          year: providedYear ?? tmdb.year,
+          posterUrl: providedPoster ?? tmdb.posterUrl,
+          synopsis: tmdb.synopsis,
+          genres,
+          moods: deriveMoods(genres),
+          runtimeMinutes: tmdb.runtimeMinutes,
+          director: tmdb.director,
+          cast: providedCast || tmdb.cast,
+          wikipediaUrl: null,
+          mediaType: tmdb.mediaType,
+          trailerUrl: tmdb.trailerUrl,
+          seasonCount: tmdb.seasonCount,
+        };
+      }
+    } catch {
+      // Fall through cleanly to Wikidata + Wikipedia pipeline.
+    }
   }
 
   let wikidata: WikidataMetadata | null = null;
@@ -630,5 +706,100 @@ export async function fetchMovieDetails(
     director: wikidata?.director ?? null,
     cast: providedCast,
     wikipediaUrl,
+    mediaType: inferMediaTypeFromText(extract, params.kind),
+    trailerUrl: null,
+    seasonCount: null,
   };
+}
+
+export async function lookupMovieDetailsByTitle(
+  params: {
+    title: string;
+    year?: number | null;
+    kind?: SearchCandidate['kind'];
+    tmdbApiKey?: string;
+  },
+  fetchImpl: FetchLike = fetch
+): Promise<MovieDetails | null> {
+  const title = params.title.trim();
+  if (!title) {
+    return null;
+  }
+  const year = parseValidYear(params.year ?? null);
+  const tmdbApiKey = params.tmdbApiKey?.trim() || '';
+
+  if (tmdbApiKey) {
+    try {
+      const tmdb = await fetchTmdbByTitle(title, year, tmdbApiKey, params.kind, fetchImpl);
+      if (tmdb) {
+        const genres = tmdb.genres.length > 0 ? tmdb.genres : (['Other'] as CanonicalGenre[]);
+        return {
+          imdbId: '',
+          title: tmdb.title || title,
+          year: tmdb.year ?? year,
+          posterUrl: tmdb.posterUrl,
+          synopsis: tmdb.synopsis,
+          genres,
+          moods: deriveMoods(genres),
+          runtimeMinutes: tmdb.runtimeMinutes,
+          director: tmdb.director,
+          cast: tmdb.cast,
+          wikipediaUrl: null,
+          mediaType: tmdb.mediaType,
+          trailerUrl: tmdb.trailerUrl,
+          seasonCount: tmdb.seasonCount,
+        };
+      }
+    } catch {
+      // Fall back to searchMovies below.
+    }
+  }
+
+  let candidates: SearchCandidate[];
+  try {
+    candidates = await searchMovies(title, fetchImpl);
+  } catch {
+    return null;
+  }
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const normalizedTarget = title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  let best = candidates[0];
+  let bestScore = -1;
+  for (const candidate of candidates) {
+    const candidateNorm = candidate.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    let score = 0;
+    if (normalizedTarget && candidateNorm === normalizedTarget) {
+      score += 50;
+    }
+    if (year !== null && candidate.year !== null) {
+      if (candidate.year === year) {
+        score += 30;
+      } else if (Math.abs(candidate.year - year) === 1) {
+        score += 15;
+      }
+    }
+    if (params.kind && candidate.kind === params.kind) {
+      score += 10;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = candidate;
+    }
+  }
+
+  return fetchMovieDetails(
+    {
+      imdbId: best.imdbId,
+      title: best.title,
+      year: best.year,
+      posterUrl: best.posterUrl,
+      cast: best.cast,
+      kind: params.kind ?? best.kind,
+      tmdbApiKey: params.tmdbApiKey,
+    },
+    fetchImpl
+  );
 }

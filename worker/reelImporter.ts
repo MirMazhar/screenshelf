@@ -1021,6 +1021,7 @@ export async function resolveExtractedTitlesWithMeta(
           year: best.year,
           posterUrl: best.posterUrl,
           cast: best.cast,
+          kind: best.kind,
         },
         fetchImpl
       );

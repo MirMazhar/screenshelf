@@ -13,6 +13,7 @@ import type {
   ReelMovieMatchMeta,
   ReelPlatform,
   SearchApiResponse,
+  SearchCandidate,
   WatchlistMergeResponse,
   WatchlistResponse,
 } from '../shared/types';
@@ -34,6 +35,7 @@ import {
   ValidationError,
   fetchMovieDetails,
   isValidWikiId,
+  lookupMovieDetailsByTitle,
   searchMovies,
 } from './movieProvider';
 import {
@@ -74,6 +76,23 @@ export interface Bindings {
   AUTH_SECRET?: string;
   AI?: Ai;
   SUPADATA_API_KEY?: string;
+  TMDB_API?: string;
+  TMDB_API_KEY?: string;
+}
+
+const VALID_KINDS = new Set<SearchCandidate['kind']>(['movie', 'tvMovie', 'short', 'series', 'other']);
+
+function getTmdbApiKey(env: Bindings): string | undefined {
+  return (env.TMDB_API ?? env.TMDB_API_KEY)?.trim() || undefined;
+}
+
+function parseOptionalKind(raw: string | undefined): SearchCandidate['kind'] | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  return VALID_KINDS.has(raw as SearchCandidate['kind'])
+    ? (raw as SearchCandidate['kind'])
+    : undefined;
 }
 
 const SEARCH_CACHE_MAX_AGE = 3600;
@@ -429,6 +448,7 @@ app.use('/api/*', async (c, next) => {
 
 app.use('/api/health', publicCorsMiddleware);
 app.use('/api/search', publicCorsMiddleware);
+app.use('/api/movie/lookup', publicCorsMiddleware);
 app.use('/api/movie/:imdbId', publicCorsMiddleware);
 app.use('/api/auth/*', noStoreMiddleware);
 app.use('/api/watchlist', noStoreMiddleware);
@@ -494,6 +514,54 @@ app.get('/api/search', async (c) => {
   }
 });
 
+app.get('/api/movie/lookup', async (c) => {
+  const rawTitle = c.req.query('title') ?? '';
+  const title = rawTitle.trim().slice(0, MAX_PARAM_TITLE_LENGTH);
+  if (!title) {
+    return jsonError(c, 400, 'Query parameter "title" is required');
+  }
+
+  const year = parseOptionalYear(c.req.query('year'));
+  const kind = parseOptionalKind(c.req.query('kind'));
+  const bypassCache = c.req.query('refresh') === '1';
+
+  const cache = getDefaultCache();
+  const cacheKey = new Request(c.req.url, { method: 'GET' });
+  if (cache && !bypassCache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return cloneCachedResponse(cached);
+    }
+  }
+
+  try {
+    const details = await lookupMovieDetailsByTitle({
+      title,
+      year,
+      kind,
+      tmdbApiKey: getTmdbApiKey(c.env),
+    });
+    if (!details) {
+      return jsonError(c, 404, 'Movie details could not be found');
+    }
+    const response = c.json(details, 200, {
+      'Cache-Control': bypassCache ? 'no-store' : `public, max-age=${MOVIE_CACHE_MAX_AGE}`,
+    });
+    if (!bypassCache) {
+      putInCache(c, cache, cacheKey, response);
+    }
+    return response;
+  } catch (error) {
+    logEvent({
+      level: 'error',
+      event: 'movie_lookup_by_title_failed',
+      path: c.req.path,
+      message: error instanceof Error ? error.message : 'Title lookup failed',
+    });
+    return jsonError(c, 502, 'Unable to load movie details');
+  }
+});
+
 app.get('/api/movie/:imdbId', async (c) => {
   const imdbId = c.req.param('imdbId').trim();
   if (!isValidImdbId(imdbId) && !isValidWikiId(imdbId)) {
@@ -504,10 +572,12 @@ app.get('/api/movie/:imdbId', async (c) => {
   const year = parseOptionalYear(c.req.query('year'));
   const posterUrl = parseOptionalPoster(c.req.query('poster'));
   const cast = c.req.query('cast')?.trim().slice(0, MAX_PARAM_CAST_LENGTH) || undefined;
+  const kind = parseOptionalKind(c.req.query('kind'));
+  const bypassCache = c.req.query('refresh') === '1';
 
   const cache = getDefaultCache();
   const cacheKey = new Request(c.req.url, { method: 'GET' });
-  if (cache) {
+  if (cache && !bypassCache) {
     const cached = await cache.match(cacheKey);
     if (cached) {
       return cloneCachedResponse(cached);
@@ -521,12 +591,16 @@ app.get('/api/movie/:imdbId', async (c) => {
       year,
       posterUrl,
       cast,
+      kind,
+      tmdbApiKey: getTmdbApiKey(c.env),
     });
     const response = c.json(details, 200, {
-      'Cache-Control': `public, max-age=${MOVIE_CACHE_MAX_AGE}`,
+      'Cache-Control': bypassCache ? 'no-store' : `public, max-age=${MOVIE_CACHE_MAX_AGE}`,
     });
 
-    putInCache(c, cache, cacheKey, response);
+    if (!bypassCache) {
+      putInCache(c, cache, cacheKey, response);
+    }
     return response;
   } catch (error) {
     if (error instanceof ValidationError) {

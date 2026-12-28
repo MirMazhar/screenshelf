@@ -175,7 +175,86 @@ describe('worker/movieProvider', () => {
       director: 'Christopher Nolan',
       cast: 'Leonardo DiCaprio',
       wikipediaUrl: 'https://en.wikipedia.org/wiki/Inception',
+      mediaType: 'movie',
+      trailerUrl: null,
+      seasonCount: null,
     });
+  });
+
+  it('uses TMDB first when tmdbApiKey is provided and skips slow Wikidata SPARQL', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ movie_results: [{ id: 27205 }], tv_results: [] }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 27205,
+          title: 'Inception',
+          release_date: '2010-07-15',
+          overview: 'A thief who steals corporate secrets through dream-sharing technology is given the inverse task of planting an idea.',
+          poster_path: '/9gk7adHYeDvHkCSEqAvQNLV5Uge.jpg',
+          runtime: 148,
+          genres: [{ name: 'Science Fiction' }, { name: 'Action' }],
+          videos: {
+            results: [
+              { site: 'YouTube', key: 'YoHD9XEInc0', type: 'Trailer', official: true, iso_639_1: 'en' },
+            ],
+          },
+          credits: {
+            crew: [{ job: 'Director', name: 'Christopher Nolan' }],
+            cast: [{ name: 'Leonardo DiCaprio' }],
+          },
+        })
+      );
+
+    const details = await fetchMovieDetails(
+      { imdbId: 'tt1375666', tmdbApiKey: 'a'.repeat(32), kind: 'movie' },
+      fetchMock
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('api.themoviedb.org/3/find/tt1375666');
+    expect(details.mediaType).toBe('movie');
+    expect(details.trailerUrl).toBe('https://www.youtube.com/watch?v=YoHD9XEInc0');
+    expect(details.runtimeMinutes).toBe(148);
+    expect(details.seasonCount).toBeNull();
+  });
+
+  it('falls back to Wikidata/Wikipedia when TMDB request fails', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error('TMDB timeout'))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          results: {
+            bindings: [
+              {
+                filmLabel: { value: 'Inception' },
+                duration: { value: '148' },
+                genres: { value: 'science fiction film' },
+                directors: { value: 'Christopher Nolan' },
+                article: { value: 'https://en.wikipedia.org/wiki/Inception' },
+              },
+            ],
+          },
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          title: 'Inception',
+          extract: 'Inception is a 2010 science fiction film.',
+          content_urls: { desktop: { page: 'https://en.wikipedia.org/wiki/Inception' } },
+        })
+      );
+
+    const details = await fetchMovieDetails(
+      { imdbId: 'tt1375666', tmdbApiKey: 'a'.repeat(32) },
+      fetchMock
+    );
+
+    expect(details.title).toBe('Inception');
+    expect(details.runtimeMinutes).toBe(148);
+    expect(details.mediaType).toBe('movie');
+    expect(details.trailerUrl).toBeNull();
   });
 
   it('degrades gracefully to Wikipedia search fallback when Wikidata fails', async () => {
@@ -339,5 +418,12 @@ describe('worker/index Hono routes', () => {
     const res = await app.request('/api/search', { method: 'OPTIONS' });
     expect(res.status).toBe(204);
     expect(res.headers.get('Access-Control-Allow-Methods')).toBe('GET, OPTIONS');
+  });
+
+  it('returns 400 when GET /api/movie/lookup is missing title', async () => {
+    const res = await app.request('/api/movie/lookup');
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe('Query parameter "title" is required');
   });
 });
