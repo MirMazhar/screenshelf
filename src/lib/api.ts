@@ -129,6 +129,8 @@ export async function fetchMovieDetailsApi(
   if (candidate.year != null) params.set('year', String(candidate.year));
   if (candidate.posterUrl) params.set('poster', candidate.posterUrl);
   if (candidate.cast) params.set('cast', candidate.cast);
+  params.set('kind', candidate.kind);
+  params.set('v', '2');
 
   const targetId = encodeURIComponent(candidate.imdbId);
 
@@ -149,6 +151,55 @@ export async function fetchMovieDetailsApi(
       throw err;
     }
     throw new Error(getFriendlyNetworkError(err, 'Could not load movie details right now.'));
+  }
+}
+
+export async function enrichSavedMovieApi(
+  movie: MovieRecord,
+  options: { refresh?: boolean; signal?: AbortSignal } = {}
+): Promise<MovieDetails | null> {
+  const params = new URLSearchParams();
+  params.set('v', '2');
+  if (movie.mediaType === 'series') {
+    params.set('kind', 'series');
+  }
+  if (options.refresh) {
+    params.set('refresh', '1');
+  }
+
+  let url: string;
+  if (movie.imdbId) {
+    params.set('title', movie.title);
+    if (movie.year != null) params.set('year', String(movie.year));
+    if (movie.posterUrl) params.set('poster', movie.posterUrl);
+    if (movie.cast) params.set('cast', movie.cast);
+    url = `/api/movie/${encodeURIComponent(movie.imdbId)}?${params.toString()}`;
+  } else {
+    params.set('title', movie.title);
+    if (movie.year != null) params.set('year', String(movie.year));
+    url = `/api/movie/lookup?${params.toString()}`;
+  }
+
+  try {
+    const res = await fetch(url, {
+      signal: options.signal,
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) {
+      throw new Error('Could not refresh details right now.');
+    }
+
+    return (await res.json()) as MovieDetails;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error(getFriendlyNetworkError(err, 'Could not refresh details right now.'));
   }
 }
 

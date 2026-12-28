@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { mapSearchKindToMediaType } from '../shared/format.ts';
 import { CANONICAL_GENRES, deriveMoods } from '../shared/genres.ts';
 import type {
   AuthUser,
@@ -21,6 +22,7 @@ import { readSharedPayloadFromUrl, usePwa } from './hooks/usePwa.ts';
 import {
   ApiError,
   deleteCloudMovieApi,
+  enrichSavedMovieApi,
   fetchWatchlistApi,
   getCurrentUserApi,
   logoutApi,
@@ -33,6 +35,7 @@ import {
   findDuplicate,
   loadMovies,
   loadTheme,
+  mergeEnrichedMovie,
   mergeMovies,
   parseImportedMovies,
   saveMovies,
@@ -69,6 +72,8 @@ export function App() {
   const [reelImportOpen, setReelImportOpen] = useState(false);
   const [reelSeedUrl, setReelSeedUrl] = useState('');
   const [pendingReelAfterAuth, setPendingReelAfterAuth] = useState<{ seedUrl: string } | null>(null);
+  const [enrichingIds, setEnrichingIds] = useState<Set<string>>(() => new Set());
+  const [enrichingAll, setEnrichingAll] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(0);
@@ -78,6 +83,8 @@ export function App() {
   const pendingReelAfterAuthRef = useRef(pendingReelAfterAuth);
   const lastSyncAtRef = useRef(0);
   const syncInFlightRef = useRef(false);
+  const autoEnrichAttemptedRef = useRef<Set<string>>(new Set());
+  const enrichingAllRef = useRef(false);
 
   useEffect(() => {
     moviesRef.current = movies;
@@ -334,6 +341,131 @@ export function App() {
     [activeMovieId, movies]
   );
 
+  const pendingEnrichCount = useMemo(
+    () => movies.filter((m) => m.mediaType === undefined).length,
+    [movies]
+  );
+
+  const enrichSingleMovie = useCallback(
+    async (
+      movieId: string,
+      options: { refresh?: boolean; silent?: boolean } = {}
+    ): Promise<boolean> => {
+      const target = moviesRef.current.find((m) => m.id === movieId);
+      if (!target) return false;
+
+      setEnrichingIds((prev) => {
+        const next = new Set(prev);
+        next.add(movieId);
+        return next;
+      });
+
+      try {
+        const details = await enrichSavedMovieApi(target, { refresh: options.refresh });
+        if (!details) {
+          if (!options.silent) {
+            showToast(`No updated details found for “${target.title}”.`, true);
+          }
+          return false;
+        }
+
+        const latest = moviesRef.current.find((m) => m.id === movieId);
+        if (!latest) return false;
+        const updated = mergeEnrichedMovie(latest, details);
+        setMovies((prev) => prev.map((m) => (m.id === movieId ? updated : m)));
+        syncUpsertMovie(updated);
+        if (options.refresh && !options.silent) {
+          showToast(`Updated details for “${updated.title}”.`);
+        }
+        return true;
+      } catch (err) {
+        if (!options.silent) {
+          showToast(
+            err instanceof Error ? err.message : 'Could not update details right now.',
+            true
+          );
+        }
+        return false;
+      } finally {
+        setEnrichingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(movieId);
+          return next;
+        });
+      }
+    },
+    [showToast, syncUpsertMovie]
+  );
+
+  // Auto-fill missing trailer, synopsis, mediaType, and runtime when opening a legacy saved item
+  useEffect(() => {
+    if (!activeMovie || activeMovie.mediaType !== undefined) return;
+    if (autoEnrichAttemptedRef.current.has(activeMovie.id)) return;
+    autoEnrichAttemptedRef.current.add(activeMovie.id);
+    void enrichSingleMovie(activeMovie.id, { silent: true });
+  }, [activeMovie, enrichSingleMovie]);
+
+  const handleRefreshMovieDetails = useCallback(
+    (movieId: string) => {
+      void enrichSingleMovie(movieId, { refresh: true, silent: false });
+    },
+    [enrichSingleMovie]
+  );
+
+  const handleEnrichShelf = useCallback(async () => {
+    if (enrichingAllRef.current) return;
+    const all = moviesRef.current;
+    if (all.length === 0) {
+      showToast('Add a movie or series first.');
+      return;
+    }
+
+    const legacyTargets = all.filter((m) => m.mediaType === undefined);
+    const isRefreshAll = legacyTargets.length === 0;
+    const targets = isRefreshAll ? [...all] : legacyTargets;
+
+    enrichingAllRef.current = true;
+    setEnrichingAll(true);
+
+    let updatedCount = 0;
+    let cursor = 0;
+    const concurrency = 3;
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const index = cursor;
+        cursor += 1;
+        const item = targets[index];
+        autoEnrichAttemptedRef.current.add(item.id);
+        const ok = await enrichSingleMovie(item.id, {
+          refresh: isRefreshAll,
+          silent: true,
+        });
+        if (ok) {
+          updatedCount += 1;
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, targets.length) }, () => worker())
+      );
+      if (updatedCount === targets.length) {
+        showToast(
+          `Updated details for ${updatedCount} ${updatedCount === 1 ? 'title' : 'titles'}.`
+        );
+      } else {
+        showToast(
+          `Updated ${updatedCount} of ${targets.length} titles.`
+        );
+      }
+    } finally {
+      enrichingAllRef.current = false;
+      setEnrichingAll(false);
+    }
+  }, [enrichSingleMovie, showToast]);
+
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
@@ -383,6 +515,9 @@ export function App() {
         director: details.director,
         cast: details.cast || candidate.cast || undefined,
         wikipediaUrl: details.wikipediaUrl,
+        mediaType: details.mediaType ?? mapSearchKindToMediaType(candidate.kind),
+        trailerUrl: details.trailerUrl ?? null,
+        seasonCount: details.seasonCount ?? null,
         watched: false,
         addedAt: new Date().toISOString(),
       };
@@ -423,6 +558,10 @@ export function App() {
         synopsis: input.synopsis,
         genres,
         moods: deriveMoods(genres),
+        runtimeMinutes: input.runtimeMinutes,
+        mediaType: input.mediaType,
+        trailerUrl: null,
+        seasonCount: null,
         sourceNote: input.sourceNote || undefined,
         watched: false,
         addedAt: new Date().toISOString(),
@@ -598,6 +737,9 @@ export function App() {
           cast: details.cast || undefined,
           sourceNote: note,
           wikipediaUrl: details.wikipediaUrl,
+          mediaType: details.mediaType ?? 'movie',
+          trailerUrl: details.trailerUrl ?? null,
+          seasonCount: details.seasonCount ?? null,
           watched: false,
           addedAt: nowIso,
         };
@@ -786,6 +928,9 @@ export function App() {
         onOpenAuth={handleOpenAuth}
         onSyncNow={handleSyncNow}
         onLogout={() => void handleLogout()}
+        pendingEnrichCount={pendingEnrichCount}
+        enrichingAll={enrichingAll}
+        onEnrichShelf={movies.length > 0 ? () => void handleEnrichShelf() : undefined}
       />
 
       <main className="app-main">
@@ -850,6 +995,8 @@ export function App() {
 
       <MovieDetailModal
         movie={activeMovie}
+        isEnriching={activeMovie ? enrichingIds.has(activeMovie.id) : false}
+        onRefreshDetails={handleRefreshMovieDetails}
         onClose={handleCloseDetailModal}
         onUpdateGenres={handleUpdateGenres}
         onUpdateSourceNote={handleUpdateSourceNote}

@@ -1,5 +1,6 @@
 import { Check, Link2, Loader2, Plus, Search, X } from 'lucide-react';
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { mapSearchKindToMediaType } from '../../shared/format.ts';
 import type { MovieDetails, MovieRecord, SearchCandidate } from '../../shared/types.ts';
 import { extractSocialVideoUrl } from '../hooks/usePwa.ts';
 import { fetchMovieDetailsApi, searchMoviesApi } from '../lib/api.ts';
@@ -448,21 +449,28 @@ export function QuickAddBar({
 
                       <div className="search-result-meta">
                         <div className="search-result-title">{candidate.title}</div>
-                        {(candidate.year != null || candidate.cast) && (
-                          <div className="search-result-sub">
-                            {candidate.year != null && (
-                              <span className="search-result-year">{candidate.year}</span>
-                            )}
-                            {candidate.year != null && candidate.cast && (
-                              <span className="meta-dot" aria-hidden="true">
-                                ·
-                              </span>
-                            )}
-                            {candidate.cast && (
-                              <span className="search-result-cast">{candidate.cast}</span>
-                            )}
-                          </div>
-                        )}
+                        <div className="search-result-sub">
+                          <span
+                            className={
+                              mapSearchKindToMediaType(candidate.kind) === 'series'
+                                ? 'search-result-kind search-result-kind--series'
+                                : 'search-result-kind'
+                            }
+                          >
+                            {mapSearchKindToMediaType(candidate.kind) === 'series' ? 'Series' : 'Movie'}
+                          </span>
+                          {candidate.year != null && (
+                            <span className="search-result-year">{candidate.year}</span>
+                          )}
+                          {candidate.year != null && candidate.cast && (
+                            <span className="meta-dot" aria-hidden="true">
+                              ·
+                            </span>
+                          )}
+                          {candidate.cast && (
+                            <span className="search-result-cast">{candidate.cast}</span>
+                          )}
+                        </div>
                       </div>
 
                       {isAdding ? (

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { MovieDetails, MovieRecord } from '../../shared/types';
-import { mergeEnrichedMovie, parseImportedMovies } from '../storage';
+import type { MovieDetails, MovieRecord } from '../../../shared/types.ts';
+import { mergeEnrichedMovie, parseImportedMovies } from '../storage.ts';
 
 describe('src/lib/storage metadata persistence & merge', () => {
   it('loads legacy records without mediaType so they remain eligible for backfill', () => {

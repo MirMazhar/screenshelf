@@ -1,4 +1,5 @@
-import { Check } from 'lucide-react';
+import { Check, Play } from 'lucide-react';
+import { extractYouTubeId, formatDurationSummary } from '../../shared/format.ts';
 import type { MovieRecord } from '../../shared/types.ts';
 import { PosterImage } from './PosterImage.tsx';
 
@@ -10,6 +11,16 @@ interface MovieCardProps {
 
 export function MovieCard({ movie, onOpen, onToggleWatched }: MovieCardProps) {
   const primaryGenre = movie.genres[0] ?? 'Other';
+  const durationLabel = formatDurationSummary(movie, 'card');
+  const hasTrailer = extractYouTubeId(movie.trailerUrl) !== null;
+  const metaParts: Array<{ key: string; text: string; mono?: boolean }> = [];
+  if (movie.year != null) {
+    metaParts.push({ key: 'year', text: String(movie.year), mono: true });
+  }
+  if (durationLabel) {
+    metaParts.push({ key: 'duration', text: durationLabel, mono: true });
+  }
+  metaParts.push({ key: 'genre', text: primaryGenre });
 
   return (
     <article className="movie-card">
@@ -22,6 +33,24 @@ export function MovieCard({ movie, onOpen, onToggleWatched }: MovieCardProps) {
         >
           <PosterImage posterUrl={movie.posterUrl} title={movie.title} year={movie.year} />
         </button>
+
+        {movie.mediaType && (
+          <span
+            className={
+              movie.mediaType === 'series'
+                ? 'movie-card-type-badge movie-card-type-badge--series'
+                : 'movie-card-type-badge'
+            }
+          >
+            {movie.mediaType === 'series' ? 'Series' : 'Movie'}
+          </span>
+        )}
+
+        {hasTrailer && (
+          <span className="movie-card-trailer-dot" title="Trailer attached" aria-hidden="true">
+            <Play size={10} fill="currentColor" strokeWidth={2} />
+          </span>
+        )}
 
         <button
           type="button"
@@ -43,15 +72,16 @@ export function MovieCard({ movie, onOpen, onToggleWatched }: MovieCardProps) {
         </button>
 
         <div className="movie-card-meta">
-          {movie.year != null && (
-            <>
-              <span className="movie-card-year">{movie.year}</span>
-              <span className="meta-dot" aria-hidden="true">
-                ·
-              </span>
-            </>
-          )}
-          <span>{primaryGenre}</span>
+          {metaParts.map((part, idx) => (
+            <span key={part.key} className="movie-card-meta-item">
+              {idx > 0 && (
+                <span className="meta-dot" aria-hidden="true">
+                  ·
+                </span>
+              )}
+              <span className={part.mono ? 'movie-card-year' : undefined}>{part.text}</span>
+            </span>
+          ))}
         </div>
       </div>
     </article>

@@ -1,26 +1,25 @@
-import { Check, ExternalLink, RotateCcw, Trash2, X } from 'lucide-react';
+import { Check, ExternalLink, Play, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  buildYouTubeEmbedUrl,
+  buildYouTubeThumbnailUrl,
+  buildYouTubeTrailerSearchUrl,
+  extractYouTubeId,
+  formatDurationSummary,
+} from '../../shared/format.ts';
 import { CANONICAL_GENRES, deriveMoods, MOODS } from '../../shared/genres.ts';
 import type { CanonicalGenre, MovieRecord } from '../../shared/types.ts';
 import { PosterImage } from './PosterImage.tsx';
 
 interface MovieDetailModalProps {
   movie: MovieRecord | null;
+  isEnriching?: boolean;
+  onRefreshDetails?: (movieId: string) => void;
   onClose: () => void;
   onUpdateGenres: (movieId: string, genres: CanonicalGenre[]) => void;
   onUpdateSourceNote: (movieId: string, note: string) => void;
   onToggleWatched: (movieId: string) => void;
   onRemove: (movieId: string) => void;
-}
-
-export function formatRuntime(minutes: number | null | undefined): string | null {
-  if (minutes == null || !Number.isFinite(minutes) || minutes <= 0) return null;
-  const total = Math.round(minutes);
-  const hours = Math.floor(total / 60);
-  const mins = total % 60;
-  if (hours === 0) return `${mins}m`;
-  if (mins === 0) return `${hours}h`;
-  return `${hours}h ${mins}m`;
 }
 
 function getSafeExternalUrl(url: string | null | undefined): string | null {
@@ -38,6 +37,8 @@ function getSafeExternalUrl(url: string | null | undefined): string | null {
 
 export function MovieDetailModal({
   movie,
+  isEnriching = false,
+  onRefreshDetails,
   onClose,
   onUpdateGenres,
   onUpdateSourceNote,
@@ -46,6 +47,7 @@ export function MovieDetailModal({
 }: MovieDetailModalProps) {
   const [noteDraft, setNoteDraft] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [playingTrailer, setPlayingTrailer] = useState(false);
 
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
@@ -60,6 +62,10 @@ export function MovieDetailModal({
     setNoteDraft(movie?.sourceNote ?? '');
     setConfirmRemove(false);
   }, [movie?.id, movie?.sourceNote]);
+
+  useEffect(() => {
+    setPlayingTrailer(false);
+  }, [movie?.id]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -90,7 +96,11 @@ export function MovieDetailModal({
 
   if (!movie) return null;
 
-  const runtimeLabel = formatRuntime(movie.runtimeMinutes);
+  const isSeries = movie.mediaType === 'series';
+  const durationLabel = formatDurationSummary(movie, 'detail');
+  const trailerVideoId = extractYouTubeId(movie.trailerUrl);
+  const safeTrailerWatchUrl = getSafeExternalUrl(movie.trailerUrl);
+  const trailerSearchUrl = buildYouTubeTrailerSearchUrl(movie.title, movie.year);
   const safeWikiUrl = getSafeExternalUrl(movie.wikipediaUrl);
   const derivedMoodIds = deriveMoods(movie.genres);
   const derivedMoodLabels = MOODS.filter((m) => derivedMoodIds.includes(m.id));
@@ -148,16 +158,30 @@ export function MovieDetailModal({
         aria-labelledby="movie-detail-title"
       >
         <div className="panel-header">
-          <h2 className="panel-title">Film details</h2>
-          <button
-            ref={closeBtnRef}
-            type="button"
-            className="icon-btn icon-btn--square"
-            onClick={onClose}
-            aria-label="Close movie details"
-          >
-            <X size={18} aria-hidden="true" />
-          </button>
+          <h2 className="panel-title">{isSeries ? 'Series details' : 'Movie details'}</h2>
+          <div className="panel-header-actions">
+            {onRefreshDetails && (
+              <button
+                type="button"
+                className="icon-btn icon-btn--square"
+                onClick={() => onRefreshDetails(movie.id)}
+                disabled={isEnriching}
+                aria-label="Refresh details from TMDB"
+                title="Refresh details"
+              >
+                <RefreshCw size={16} className={isEnriching ? 'spin' : undefined} aria-hidden="true" />
+              </button>
+            )}
+            <button
+              ref={closeBtnRef}
+              type="button"
+              className="icon-btn icon-btn--square"
+              onClick={onClose}
+              aria-label="Close movie details"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         <div className="panel-body">
@@ -171,43 +195,121 @@ export function MovieDetailModal({
                 {movie.title}
               </h3>
 
-              {(movie.year != null || runtimeLabel) && (
+              {(movie.mediaType || movie.year != null || durationLabel) && (
                 <div className="detail-facts">
+                  {movie.mediaType && (
+                    <span
+                      className={
+                        isSeries
+                          ? 'detail-type-badge detail-type-badge--series'
+                          : 'detail-type-badge'
+                      }
+                    >
+                      {isSeries ? 'Series' : 'Movie'}
+                    </span>
+                  )}
                   {movie.year != null && <span className="detail-fact-mono">{movie.year}</span>}
-                  {movie.year != null && runtimeLabel && (
+                  {movie.year != null && durationLabel && (
                     <span className="meta-dot" aria-hidden="true">
                       ·
                     </span>
                   )}
-                  {runtimeLabel && <span className="detail-fact-mono">{runtimeLabel}</span>}
+                  {durationLabel && <span className="detail-fact-mono">{durationLabel}</span>}
                 </div>
               )}
 
               {movie.director && (
                 <p className="detail-director">
-                  Directed by <strong>{movie.director}</strong>
+                  {isSeries ? 'Created by ' : 'Directed by '}
+                  <strong>{movie.director}</strong>
                 </p>
               )}
             </div>
           </div>
 
-          {(movie.synopsis || safeWikiUrl) && (
-            <div>
+          <div>
+            <div className="detail-section-header">
               <span className="detail-section-label">Synopsis</span>
-              {movie.synopsis && <p className="detail-synopsis">{movie.synopsis}</p>}
-              {safeWikiUrl && (
-                <a
-                  href={safeWikiUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="detail-wiki-link"
-                >
-                  <span>Read on Wikipedia</span>
-                  <ExternalLink size={14} aria-hidden="true" />
-                </a>
-              )}
+              {isEnriching && <span className="detail-enrich-status">Updating details…</span>}
             </div>
-          )}
+            {movie.synopsis ? (
+              <p className="detail-synopsis">{movie.synopsis}</p>
+            ) : (
+              <p className="detail-synopsis-empty">
+                {isEnriching ? 'Fetching a spoiler-free plot…' : 'No synopsis available yet.'}
+              </p>
+            )}
+            {safeWikiUrl && (
+              <a
+                href={safeWikiUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="detail-wiki-link"
+              >
+                <span>Read on Wikipedia</span>
+                <ExternalLink size={14} aria-hidden="true" />
+              </a>
+            )}
+          </div>
+
+          <div>
+            <span className="detail-section-label">Trailer</span>
+            {trailerVideoId ? (
+              <>
+                <div className="trailer-box">
+                  {playingTrailer ? (
+                    <iframe
+                      className="trailer-iframe"
+                      src={buildYouTubeEmbedUrl(trailerVideoId)}
+                      title={`${movie.title} trailer`}
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="trailer-poster-btn"
+                      onClick={() => setPlayingTrailer(true)}
+                      aria-label={`Play ${movie.title} trailer`}
+                    >
+                      <img
+                        src={buildYouTubeThumbnailUrl(trailerVideoId)}
+                        alt={`${movie.title} trailer thumbnail`}
+                        loading="lazy"
+                        className="trailer-thumb-img"
+                      />
+                      <span className="trailer-play-pill">
+                        <Play size={14} fill="currentColor" aria-hidden="true" />
+                        <span>Play trailer</span>
+                      </span>
+                    </button>
+                  )}
+                </div>
+                {safeTrailerWatchUrl && (
+                  <a
+                    href={safeTrailerWatchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="detail-wiki-link"
+                  >
+                    <span>Open on YouTube</span>
+                    <ExternalLink size={14} aria-hidden="true" />
+                  </a>
+                )}
+              </>
+            ) : (
+              <a
+                href={trailerSearchUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="detail-wiki-link detail-wiki-link--flush"
+              >
+                <Play size={13} aria-hidden="true" />
+                <span>Search trailer on YouTube</span>
+                <ExternalLink size={13} aria-hidden="true" />
+              </a>
+            )}
+          </div>
 
           {movie.cast && (
             <div>

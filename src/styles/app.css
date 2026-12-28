@@ -2090,3 +2090,220 @@
   color: var(--accent);
   text-decoration-color: var(--accent);
 }
+
+/* ── Trailers, Media Type Badges & Runtime Metadata ────────── */
+.movie-card-type-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background-color: rgba(23, 22, 20, 0.8);
+  color: #F2EFE9;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.movie-card-type-badge--series {
+  background-color: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+
+.movie-card-trailer-dot {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background-color: rgba(23, 22, 20, 0.78);
+  color: #F2EFE9;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.movie-card-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.search-result-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.search-result-kind--series {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.panel-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.detail-type-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1;
+}
+
+.detail-type-badge--series {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.detail-section-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.detail-section-header .detail-section-label {
+  margin-bottom: 0;
+}
+
+.detail-enrich-status {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--ink-secondary);
+}
+
+.detail-synopsis-empty {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--ink-secondary);
+}
+
+.detail-wiki-link--flush {
+  margin-top: 0;
+}
+
+.trailer-box {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background-color: #121110;
+  overflow: hidden;
+}
+
+.trailer-poster-btn {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background-color: #121110;
+  cursor: pointer;
+}
+
+.trailer-poster-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.trailer-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.9;
+  transition: opacity var(--t-fast), transform var(--t-med);
+}
+
+.trailer-poster-btn:hover .trailer-thumb-img {
+  opacity: 1;
+  transform: scale(1.02);
+}
+
+.trailer-play-pill {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background-color: rgba(18, 17, 16, 0.88);
+  color: #F2EFE9;
+  font-size: 0.84rem;
+  font-weight: 600;
+  transition: background-color var(--t-fast), border-color var(--t-fast), transform var(--t-fast);
+}
+
+.trailer-poster-btn:hover .trailer-play-pill {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  transform: translate(-50%, -50%) scale(1.03);
+}
+
+.trailer-iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.manual-type-segmented {
+  width: 100%;
+  height: 40px;
+}
+
+.manual-type-segmented .segmented-btn {
+  flex: 1;
+  justify-content: center;
+  height: 32px;
+}

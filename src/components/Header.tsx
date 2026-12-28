@@ -17,6 +17,9 @@ interface HeaderProps {
   onOpenAuth: () => void;
   onSyncNow: () => void;
   onLogout: () => void;
+  pendingEnrichCount?: number;
+  enrichingAll?: boolean;
+  onEnrichShelf?: () => void;
 }
 
 export function Header({
@@ -33,6 +36,9 @@ export function Header({
   onOpenAuth,
   onSyncNow,
   onLogout,
+  pendingEnrichCount = 0,
+  enrichingAll = false,
+  onEnrichShelf,
 }: HeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
@@ -85,6 +91,11 @@ export function Header({
   const handleSyncClick = () => {
     setMenuOpen(false);
     onSyncNow();
+  };
+
+  const handleEnrichClick = () => {
+    setMenuOpen(false);
+    onEnrichShelf?.();
   };
 
   const handleLogoutClick = () => {
@@ -194,6 +205,24 @@ export function Header({
                   >
                     <RefreshCw size={16} className={syncing ? 'spin' : undefined} aria-hidden="true" />
                     <span>{syncing ? 'Syncing…' : 'Sync now'}</span>
+                  </button>
+                )}
+                {onEnrichShelf && (
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    role="menuitem"
+                    onClick={handleEnrichClick}
+                    disabled={enrichingAll}
+                  >
+                    <RefreshCw size={16} className={enrichingAll ? 'spin' : undefined} aria-hidden="true" />
+                    <span>
+                      {enrichingAll
+                        ? 'Updating details…'
+                        : pendingEnrichCount > 0
+                          ? `Update movie details (${pendingEnrichCount})`
+                          : 'Refresh all details'}
+                    </span>
                   </button>
                 )}
                 <button type="button" className="dropdown-item" role="menuitem" onClick={handleExportClick}>

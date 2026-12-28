@@ -1,12 +1,14 @@
 import { X } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { CANONICAL_GENRES } from '../../shared/genres.ts';
-import type { CanonicalGenre } from '../../shared/types.ts';
+import type { CanonicalGenre, MediaType } from '../../shared/types.ts';
 
 export interface ManualMovieInput {
   title: string;
   year: number | null;
   genre: CanonicalGenre;
+  mediaType: MediaType;
+  runtimeMinutes: number | null;
   sourceNote: string;
   synopsis: string;
 }
@@ -21,6 +23,8 @@ interface ManualAddModalProps {
 export function ManualAddModal({ isOpen, initialTitle = '', onClose, onAdd }: ManualAddModalProps) {
   const [title, setTitle] = useState('');
   const [yearInput, setYearInput] = useState('');
+  const [runtimeInput, setRuntimeInput] = useState('');
+  const [mediaType, setMediaType] = useState<MediaType>('movie');
   const [genre, setGenre] = useState<CanonicalGenre>('Drama');
   const [sourceNote, setSourceNote] = useState('');
   const [synopsis, setSynopsis] = useState('');
@@ -40,6 +44,8 @@ export function ManualAddModal({ isOpen, initialTitle = '', onClose, onAdd }: Ma
 
     setTitle(initialTitle);
     setYearInput('');
+    setRuntimeInput('');
+    setMediaType('movie');
     setGenre('Drama');
     setSourceNote('');
     setSynopsis('');
@@ -107,10 +113,21 @@ export function ManualAddModal({ isOpen, initialTitle = '', onClose, onAdd }: Ma
 
     if (hasError) return;
 
+    const cleanRuntime = runtimeInput.trim();
+    let parsedRuntime: number | null = null;
+    if (cleanRuntime) {
+      const num = Number(cleanRuntime);
+      if (Number.isFinite(num) && num >= 1 && num <= 1500) {
+        parsedRuntime = Math.round(num);
+      }
+    }
+
     onAdd({
       title: cleanTitle,
       year: parsedYear,
       genre,
+      mediaType,
+      runtimeMinutes: parsedRuntime,
       sourceNote: sourceNote.trim(),
       synopsis: synopsis.trim(),
     });
@@ -171,6 +188,51 @@ export function ManualAddModal({ isOpen, initialTitle = '', onClose, onAdd }: Ma
                   {titleError}
                 </p>
               )}
+            </div>
+
+            <div className="field-row">
+              <div className="field">
+                <span className="field-label" id="manual-type-label">
+                  Type
+                </span>
+                <div className="segmented manual-type-segmented" role="group" aria-labelledby="manual-type-label">
+                  <button
+                    type="button"
+                    className="segmented-btn"
+                    aria-pressed={mediaType === 'movie'}
+                    onClick={() => setMediaType('movie')}
+                  >
+                    Movie
+                  </button>
+                  <button
+                    type="button"
+                    className="segmented-btn"
+                    aria-pressed={mediaType === 'series'}
+                    onClick={() => setMediaType('series')}
+                  >
+                    Series
+                  </button>
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="manual-runtime" className="field-label">
+                  {mediaType === 'series' ? 'Episode (min)' : 'Runtime (min)'}{' '}
+                  <span className="field-optional">(opt.)</span>
+                </label>
+                <input
+                  id="manual-runtime"
+                  type="text"
+                  inputMode="numeric"
+                  className="input tabular"
+                  maxLength={4}
+                  value={runtimeInput}
+                  onChange={(event) => {
+                    setRuntimeInput(event.target.value.replace(/\D/g, '').slice(0, 4));
+                  }}
+                  placeholder={mediaType === 'series' ? '45' : '120'}
+                />
+              </div>
             </div>
 
             <div className="field-row">
@@ -253,7 +315,7 @@ export function ManualAddModal({ isOpen, initialTitle = '', onClose, onAdd }: Ma
               Cancel
             </button>
             <button type="submit" className="btn btn--primary">
-              Add Movie
+              {mediaType === 'series' ? 'Add Series' : 'Add Movie'}
             </button>
           </div>
         </form>
