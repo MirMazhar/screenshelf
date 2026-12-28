@@ -37,6 +37,9 @@ interface StoredMovie {
   cast_text: string | null;
   source_note: string | null;
   wikipedia_url: string | null;
+  media_type: string | null;
+  trailer_url: string | null;
+  season_count: number | null;
   watched: number;
   added_at: string;
   watched_at: string | null;
@@ -109,6 +112,9 @@ function createMockD1(): D1Database {
             castText,
             sourceNote,
             wikipediaUrl,
+            mediaType,
+            trailerUrl,
+            seasonCount,
             watched,
             addedAt,
             watchedAt,
@@ -128,6 +134,9 @@ function createMockD1(): D1Database {
             string | null,
             string | null,
             string | null,
+            string | null,
+            string | null,
+            number | null,
             number,
             string,
             string | null,
@@ -149,6 +158,9 @@ function createMockD1(): D1Database {
             cast_text: castText,
             source_note: sourceNote,
             wikipedia_url: wikipediaUrl,
+            media_type: mediaType,
+            trailer_url: trailerUrl,
+            season_count: seasonCount,
             watched,
             added_at: addedAt,
             watched_at: watchedAt,
@@ -492,6 +504,78 @@ describe('worker/index auth and watchlist routes', () => {
     const listAFinalBody = (await listAFinal.json()) as { movies: MovieRecord[] };
     expect(listAFinalBody.movies).toHaveLength(1);
     expect(listAFinalBody.movies[0]?.title).toBe('Interstellar');
+  });
+
+  it('persists mediaType, sanitized YouTube trailerUrl, and seasonCount, rejecting non-YouTube URLs', async () => {
+    const db = createMockD1();
+    const env: Bindings = { DB: db, AUTH_SECRET: secret };
+
+    const reg = await app.request(
+      'https://screenshelf.example/api/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'metauser', password: 'strong-password-1' }),
+      },
+      env
+    );
+    const cookie = reg.headers.get('Set-Cookie')?.split(';')[0] ?? '';
+
+    const putSeries = await app.request(
+      'https://screenshelf.example/api/watchlist/movies/bb-1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify(
+          makeMovie({
+            id: 'bb-1',
+            imdbId: 'tt0903747',
+            title: 'Breaking Bad',
+            year: 2008,
+            mediaType: 'series',
+            trailerUrl: 'https://youtu.be/HhesaQXLuRY',
+            seasonCount: 5,
+            runtimeMinutes: 47,
+          })
+        ),
+      },
+      env
+    );
+    expect(putSeries.status).toBe(200);
+
+    const putEvil = await app.request(
+      'https://screenshelf.example/api/watchlist/movies/evil-1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify(
+          makeMovie({
+            id: 'evil-1',
+            title: 'Untrusted Trailer',
+            trailerUrl: 'https://evil.example/watch?v=HhesaQXLuRY',
+            mediaType: 'movie',
+          })
+        ),
+      },
+      env
+    );
+    expect(putEvil.status).toBe(200);
+
+    const listRes = await app.request(
+      'https://screenshelf.example/api/watchlist',
+      { headers: { Cookie: cookie } },
+      env
+    );
+    expect(listRes.status).toBe(200);
+    const body = (await listRes.json()) as { movies: MovieRecord[] };
+    const bb = body.movies.find((m) => m.id === 'bb-1');
+    const evil = body.movies.find((m) => m.id === 'evil-1');
+    expect(bb?.mediaType).toBe('series');
+    expect(bb?.trailerUrl).toBe('https://www.youtube.com/watch?v=HhesaQXLuRY');
+    expect(bb?.seasonCount).toBe(5);
+    expect(bb?.runtimeMinutes).toBe(47);
+    expect(evil?.mediaType).toBe('movie');
+    expect(evil?.trailerUrl ?? null).toBeNull();
   });
 
   it('keeps OPTIONS preflight and wildcard CORS on public routes only', async () => {

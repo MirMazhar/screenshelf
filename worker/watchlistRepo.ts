@@ -1,5 +1,6 @@
+import { buildCanonicalYouTubeUrl, extractYouTubeId } from '../shared/format';
 import { CANONICAL_GENRES, deriveMoods, isValidImdbId } from '../shared/genres';
-import type { CanonicalGenre, MovieRecord } from '../shared/types';
+import type { CanonicalGenre, MediaType, MovieRecord } from '../shared/types';
 import { isValidWikiId } from './movieProvider';
 
 export const MAX_MERGE_MOVIES = 500;
@@ -31,6 +32,9 @@ interface MovieRow {
   cast_text: string | null;
   source_note: string | null;
   wikipedia_url: string | null;
+  media_type: string | null;
+  trailer_url: string | null;
+  season_count: number | null;
   watched: number;
   added_at: string;
   watched_at: string | null;
@@ -82,6 +86,44 @@ function sanitizeRuntime(raw: unknown): number | null {
     return null;
   }
   return raw >= 1 && raw <= 2000 ? raw : null;
+}
+
+function sanitizeMediaType(raw: unknown): MediaType | undefined {
+  if (raw === 'movie' || raw === 'series') {
+    return raw;
+  }
+  return undefined;
+}
+
+function sanitizeTrailerUrl(raw: unknown): string | null | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (raw === null) {
+    return null;
+  }
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const videoId = extractYouTubeId(trimmed);
+  return videoId ? buildCanonicalYouTubeUrl(videoId) : null;
+}
+
+function sanitizeSeasonCount(raw: unknown): number | null | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (raw === null) {
+    return null;
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+    return null;
+  }
+  return raw >= 1 && raw <= 200 ? raw : null;
 }
 
 function sanitizeOptionalString(raw: unknown, maxLength: number): string | undefined {
@@ -171,6 +213,9 @@ export function sanitizeIncomingMovie(raw: unknown): MovieRecord | null {
   const cast = sanitizeOptionalString(input.cast, MAX_CAST_LENGTH);
   const sourceNote = sanitizeOptionalString(input.sourceNote, MAX_SOURCE_NOTE_LENGTH);
   const wikipediaUrl = sanitizeSafeUrl(input.wikipediaUrl);
+  const mediaType = sanitizeMediaType(input.mediaType);
+  const trailerUrl = sanitizeTrailerUrl(input.trailerUrl);
+  const seasonCount = sanitizeSeasonCount(input.seasonCount);
   const watched = input.watched === true;
   const addedAt = sanitizeIsoDate(input.addedAt) ?? new Date().toISOString();
   const watchedAt = watched ? sanitizeIsoDate(input.watchedAt) ?? undefined : undefined;
@@ -198,6 +243,15 @@ export function sanitizeIncomingMovie(raw: unknown): MovieRecord | null {
   }
   if (sourceNote !== undefined) {
     record.sourceNote = sourceNote;
+  }
+  if (mediaType !== undefined) {
+    record.mediaType = mediaType;
+  }
+  if (trailerUrl !== undefined) {
+    record.trailerUrl = trailerUrl;
+  }
+  if (seasonCount !== undefined) {
+    record.seasonCount = seasonCount;
   }
   if (watchedAt !== undefined) {
     record.watchedAt = watchedAt;
@@ -233,6 +287,17 @@ function mapRowToMovie(row: MovieRow): MovieRecord {
   if (row.source_note) {
     record.sourceNote = row.source_note;
   }
+  const mediaType = sanitizeMediaType(row.media_type);
+  if (mediaType !== undefined) {
+    record.mediaType = mediaType;
+  }
+  if (row.trailer_url !== null && row.trailer_url !== undefined) {
+    const safeTrailer = sanitizeTrailerUrl(row.trailer_url);
+    record.trailerUrl = safeTrailer ?? null;
+  }
+  if (row.season_count !== null && row.season_count !== undefined) {
+    record.seasonCount = sanitizeSeasonCount(row.season_count) ?? null;
+  }
   if (row.watched_at) {
     record.watchedAt = row.watched_at;
   }
@@ -244,8 +309,9 @@ const UPSERT_MOVIE_SQL = `
   INSERT INTO movies (
     id, user_id, imdb_id, title, year, poster_url, synopsis,
     genres_json, moods_json, runtime_minutes, director, cast_text,
-    source_note, wikipedia_url, watched, added_at, watched_at, updated_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    source_note, wikipedia_url, media_type, trailer_url, season_count,
+    watched, added_at, watched_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT (user_id, id) DO UPDATE SET
     imdb_id = excluded.imdb_id,
     title = excluded.title,
@@ -259,6 +325,9 @@ const UPSERT_MOVIE_SQL = `
     cast_text = excluded.cast_text,
     source_note = excluded.source_note,
     wikipedia_url = excluded.wikipedia_url,
+    media_type = excluded.media_type,
+    trailer_url = excluded.trailer_url,
+    season_count = excluded.season_count,
     watched = excluded.watched,
     added_at = excluded.added_at,
     watched_at = excluded.watched_at,
@@ -288,6 +357,9 @@ function bindUpsertStatement(
       movie.cast ?? null,
       movie.sourceNote ?? null,
       movie.wikipediaUrl ?? null,
+      movie.mediaType ?? null,
+      movie.trailerUrl ?? null,
+      movie.seasonCount ?? null,
       movie.watched ? 1 : 0,
       movie.addedAt,
       movie.watchedAt ?? null,
@@ -309,7 +381,8 @@ export async function listUserMovies(db: D1Database, userId: string): Promise<Mo
       `SELECT
         id, imdb_id, title, year, poster_url, synopsis,
         genres_json, moods_json, runtime_minutes, director, cast_text,
-        source_note, wikipedia_url, watched, added_at, watched_at
+        source_note, wikipedia_url, media_type, trailer_url, season_count,
+        watched, added_at, watched_at
       FROM movies
       WHERE user_id = ?
       ORDER BY added_at DESC`

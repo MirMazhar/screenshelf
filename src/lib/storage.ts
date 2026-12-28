@@ -1,5 +1,6 @@
+import { buildCanonicalYouTubeUrl, extractYouTubeId } from '../../shared/format.ts';
 import { CANONICAL_GENRES, deriveMoods } from '../../shared/genres.ts';
-import type { CanonicalGenre, MovieRecord } from '../../shared/types.ts';
+import type { CanonicalGenre, MediaType, MovieDetails, MovieRecord } from '../../shared/types.ts';
 
 export const MOVIES_STORAGE_KEY = 'screenshelf:v1:movies';
 export const THEME_STORAGE_KEY = 'screenshelf:v1:theme';
@@ -174,6 +175,32 @@ function isSafeImportedWikiId(imdbRaw: string): boolean {
   }
 }
 
+function sanitizeMediaType(value: unknown): MediaType | undefined {
+  if (value === 'movie' || value === 'series') {
+    return value;
+  }
+  return undefined;
+}
+
+function sanitizeTrailerUrl(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const videoId = extractYouTubeId(trimmed);
+  return videoId ? buildCanonicalYouTubeUrl(videoId) : null;
+}
+
+function sanitizeSeasonCount(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 200) {
+    return Math.round(value);
+  }
+  return undefined;
+}
+
 function sanitizeMovieItem(raw: unknown): MovieRecord | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -197,7 +224,7 @@ function sanitizeMovieItem(raw: unknown): MovieRecord | null {
   const watched = Boolean(obj.watched);
   const watchedAt = watched ? (sanitizeIsoDate(obj.watchedAt) ?? new Date().toISOString()) : undefined;
 
-  return {
+  const record: MovieRecord = {
     id: sanitizeString(obj.id, 100) ?? createMovieId(),
     imdbId,
     title,
@@ -214,6 +241,54 @@ function sanitizeMovieItem(raw: unknown): MovieRecord | null {
     watched,
     addedAt,
     watchedAt,
+  };
+
+  const mediaType = sanitizeMediaType(obj.mediaType);
+  if (mediaType !== undefined) {
+    record.mediaType = mediaType;
+  }
+  const trailerUrl = sanitizeTrailerUrl(obj.trailerUrl);
+  if (trailerUrl !== undefined) {
+    record.trailerUrl = trailerUrl;
+  }
+  const seasonCount = sanitizeSeasonCount(obj.seasonCount);
+  if (seasonCount !== undefined) {
+    record.seasonCount = seasonCount;
+  }
+
+  return record;
+}
+
+export function mergeEnrichedMovie(existing: MovieRecord, details: MovieDetails): MovieRecord {
+  const hasCustomGenres =
+    existing.genres.length > 0 && !(existing.genres.length === 1 && existing.genres[0] === 'Other');
+  const genres: CanonicalGenre[] = hasCustomGenres
+    ? existing.genres
+    : details.genres.length > 0
+      ? details.genres
+      : ['Other'];
+  const moods = deriveMoods(genres);
+
+  const safeTrailer =
+    details.trailerUrl !== undefined
+      ? sanitizeTrailerUrl(details.trailerUrl) ?? null
+      : (existing.trailerUrl ?? null);
+
+  return {
+    ...existing,
+    imdbId: existing.imdbId || (details.imdbId ? details.imdbId : undefined),
+    posterUrl: existing.posterUrl ?? details.posterUrl ?? null,
+    synopsis: details.synopsis || existing.synopsis,
+    genres,
+    moods,
+    runtimeMinutes: details.runtimeMinutes ?? existing.runtimeMinutes ?? null,
+    director: details.director ?? existing.director ?? null,
+    cast: existing.cast || details.cast || undefined,
+    wikipediaUrl: existing.wikipediaUrl ?? details.wikipediaUrl ?? null,
+    mediaType: details.mediaType ?? existing.mediaType ?? 'movie',
+    trailerUrl: safeTrailer,
+    seasonCount:
+      details.seasonCount !== undefined ? details.seasonCount : (existing.seasonCount ?? null),
   };
 }
 
