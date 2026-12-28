@@ -33,6 +33,8 @@ export interface MoodDefinition {
   genres: CanonicalGenre[];
 }
 
+export type MediaType = 'movie' | 'series';
+
 export interface SearchCandidate {
   imdbId: string; // e.g. "tt1375666" or "wiki:Some_Title" for Wikipedia fallback hits
   title: string;
@@ -55,6 +57,9 @@ export interface MovieDetails {
   director: string | null;
   cast: string;
   wikipediaUrl: string | null;
+  mediaType?: MediaType;
+  trailerUrl?: string | null;
+  seasonCount?: number | null;
 }
 
 export interface MovieRecord {
@@ -71,6 +76,9 @@ export interface MovieRecord {
   cast?: string;
   sourceNote?: string;
   wikipediaUrl?: string | null;
+  mediaType?: MediaType;
+  trailerUrl?: string | null;
+  seasonCount?: number | null;
   watched: boolean;
   addedAt: string;
   watchedAt?: string;
