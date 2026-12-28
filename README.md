@@ -2,7 +2,7 @@
   <img src="public/favicon.svg" alt="ScreenShelf icon" width="72" height="72" />
   <h1>ScreenShelf</h1>
   <p><strong>A calm, zero-key personal watchlist for movies &amp; series.</strong></p>
-  <p>Save recommendations before they vanish in your Instagram saves — automatically enriched with poster, year, genres, runtime, director, and a short synopsis, ready to filter by mood when it's time to watch.</p>
+  <p>Save recommendations before they vanish in your Instagram saves — automatically enriched with poster, Movie/Series badge, formatted runtime (<code>1 h 30 m</code>), director, a 2–3 line spoiler-free plot, and an official YouTube trailer, ready to filter by mood when it's time to watch.</p>
 
   <p>
     <a href="https://github.com/MirMazhar/screenshelf/actions/workflows/ci.yml"><img src="https://github.com/MirMazhar/screenshelf/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -20,7 +20,8 @@
 
 Good movie and series recommendations pop up everywhere — a reel, a friend's text, a passing conversation — and disappear the moment you actually want something to watch. ScreenShelf stays intentionally small and fast:
 
-- **Zero API keys required** — searches IMDb's public autocomplete CDN and enriches metadata via Wikidata SPARQL + Wikipedia REST.
+- **Zero API keys required (optional TMDB boost)** — searches IMDb's public autocomplete CDN and enriches metadata via Wikidata SPARQL + Wikipedia REST out of the box. Add a free `TMDB_API` key for official YouTube trailers, curated 2–3 line spoiler-free plots, exact runtimes, and series season counts (with automatic keyless fallback).
+- **Trailers, Spoiler-Free Plots & Time Commitment** — read a concise 2–3 line spoiler-free plot and play official YouTube trailers inline (`youtube-nocookie.com` click-to-play, zero autoplay noise) right inside the details drawer. Every title clearly shows **Movie** vs. **Series** and human-readable runtime (`1 h 30 m` or `5 seasons · 47 m/ep`). Already-saved titles backfill automatically on open or in one tap via **Update movie details**.
 - **Genre & Mood shelf** — groups your list cleanly **By Genre** (no duplicates) and maps titles to 5 practical moods: `Feel-Good`, `Mind-Bender`, `Edge of Seat`, `Deep & Moving`, and `Late-Night`.
 - **Import from Instagram Reels, Shorts & TikTok** — paste a social video link (or share directly from Instagram on Android) to fetch the transcript via **Supadata**, check if it's movie/series-related with **Cloudflare Workers AI** (`Llama 3.3 70B`), extract up to 10 titles, enrich them automatically, and add them with one tap (or **Auto-add**). Includes **Paste Text** fallback and a 30-day D1 cache so popular reels cost zero repeat credits.
 - **Scene Detective** — uploader didn't name the movie? Upload **1–2 screenshots** of the scene (`Llama 3.2 11B Vision`) or paste spoken dialogue/clues — ScreenShelf fuses visual context, dialogue, and your optional hint into **top 3–5 ranked guesses** with confidence badges (`High match`, `Likely`, `Possible`), cast, 1-line reasoning, and a Google Lens fallback. Scene guesses are **never auto-added** so your shelf stays clean.
@@ -42,7 +43,8 @@ flowchart LR
   Worker -->|"Reel Transcript (200/202)"| Supadata["Supadata API"]
   Worker -->|"Movie Gate, Scene Detective & Vision"| AI["Workers AI (Llama 3.3 / 3.2)"]
   Worker -->|"Search & Posters"| IMDb["IMDb Suggestion CDN"]
-  Worker -->|"Genres, Runtime, Director"| Wikidata["Wikidata SPARQL"]
+  Worker -->|"Trailers, Plot, Runtime & Series"| TMDB["TMDB API (Optional)"]
+  Worker -->|"Genres, Runtime, Director (Fallback)"| Wikidata["Wikidata SPARQL"]
   Worker -->|"Synopsis & Fallback"| Wiki["Wikipedia REST API"]
   User --- Storage["localStorage + JSON Backup"]
 ```
@@ -69,27 +71,28 @@ npx wrangler login
 npx wrangler d1 create screenshelf-db        # copy the database_id into wrangler.jsonc
 npx wrangler d1 migrations apply screenshelf-db --remote
 npx wrangler secret put AUTH_SECRET          # random 32+ byte secret for cookie signing
+npx wrangler secret put TMDB_API             # optional: free TMDB key for trailers, spoiler-free plots & runtimes
 npx wrangler secret put SUPADATA_API_KEY     # optional: free key from supadata.ai for Reel URL import
 npm run deploy
 ```
 
 Wrangler publishes both the Hono API (`/api/*`) and the static PWA bundle (`dist/client/`) to your `*.workers.dev` URL. To update later, run `npm run deploy` — installed devices pick up the new version automatically.
 
-> **Keep secrets out of Git.** For local dev, put `AUTH_SECRET=<random-hex>` in `.dev.vars` (gitignored). Without `DB` and `AUTH_SECRET`, the app still works seamlessly in local-only guest mode.
+> **Keep secrets out of Git.** For local dev, put `AUTH_SECRET=<random-hex>` and optionally `TMDB_API=<your-tmdb-key>` in `.dev.vars` (gitignored). Without `DB` and `AUTH_SECRET`, the app still works seamlessly in local-only guest mode; without `TMDB_API`, enrichment falls back cleanly to keyless Wikidata + Wikipedia.
 
 ## Security & Privacy
 
-- **Zero upstream API keys in code** — all movie metadata sources are public, keyless endpoints.
+- **Zero required API keys in code** — keyless fallbacks work out of the box, and optional secrets (`TMDB_API`, `AUTH_SECRET`, `SUPADATA_API_KEY`) stay strictly server-side in Worker bindings (never exposed to the browser, logs, or cache keys).
 - **Hardened auth** — passwords hashed with Web Crypto PBKDF2-SHA256 (`100,000` iterations + random 16-byte salt), constant-time verification, dummy hash check on unknown usernames, HMAC-SHA256 signed `HttpOnly` / `SameSite=Lax` / `Secure` cookies, and `Cache-Control: no-store` on all auth & watchlist routes.
 - **Input & SQL safety** — D1 queries use strict parameterized `.bind(...)` statements; IMDb IDs are validated (`^tt\d{5,10}$`) before SPARQL queries; Reel URLs are restricted to an exact `https:` social-platform allowlist; async reel poll jobs use HMAC-signed tokens to prevent cache poisoning; daily import quota (`20/day/user`) protects your free AI/Supadata limits.
-- **Safe URL handling** — external Wikipedia and poster links allow only `http:` / `https:` URLs, and imported JSON backups are strictly sanitized and size-capped (`5 MB`).
+- **Safe URL & embed handling** — external Wikipedia and poster links allow only `http:` / `https:` URLs, trailers enforce strict 11-character YouTube video ID validation (`youtube-nocookie.com` embeds), and imported JSON backups are strictly sanitized and size-capped (`5 MB`).
 
 ## Scripts
 
 | Command | Description |
 | --- | --- |
 | `npm run dev` | Start Vite + Cloudflare Worker dev server |
-| `npm test` | Run Vitest unit tests (`shared/` & `worker/`) |
+| `npm test` | Run Vitest unit tests (`shared/`, `src/` & `worker/`) |
 | `npm run build` | Type-check (`tsc -b`) and build Worker + PWA |
 | `npm run deploy` | Build and deploy to Cloudflare Workers |
 | `npm run cf-typegen` | Regenerate Wrangler binding types |
@@ -97,11 +100,12 @@ Wrangler publishes both the Hono API (`/api/*`) and the static PWA bundle (`dist
 ## Project Structure
 
 ```text
+├── migrations/      # Cloudflare D1 SQL migrations (auth, reel cache, metadata)
 ├── public/          # Favicon & generated PWA icons (192, 512, maskable)
 ├── scripts/         # Zero-dependency PNG icon generator
-├── shared/          # Canonical genres, mood mapping, synopsis trimmer & tests
+├── shared/          # Canonical genres, mood mapping, runtime/YouTube formatters & tests
 ├── src/             # React 19 UI, CSS design tokens, localStorage & PWA hook
-├── worker/          # Hono API Worker, IMDb/Wikidata/Wikipedia provider & tests
+├── worker/          # Hono API Worker, TMDB/IMDb/Wikidata/Wikipedia providers & tests
 ├── docs/DESIGN.md   # Architecture, palette & edge-case notes
 └── wrangler.jsonc   # Cloudflare Workers + Static Assets config
 ```
