@@ -211,9 +211,13 @@ export function App() {
   const syncUpsertMovie = useCallback(
     (record: MovieRecord) => {
       if (!userRef.current) return;
-      void upsertCloudMovieApi(record).catch((err) => {
-        handleCloudError(err, 'Saved locally, but cloud sync failed.');
-      });
+      void upsertCloudMovieApi(record)
+        .then(() => {
+          lastSyncAtRef.current = Date.now();
+        })
+        .catch((err) => {
+          handleCloudError(err, 'Saved locally, but cloud sync failed.');
+        });
     },
     [handleCloudError]
   );
@@ -369,18 +373,12 @@ export function App() {
           return false;
         }
 
-        let updated: MovieRecord | null = null;
-        setMovies((prev) => {
-          const next = prev.map((m) => {
-            if (m.id !== movieId) return m;
-            updated = mergeEnrichedMovie(m, details);
-            return updated;
-          });
-          moviesRef.current = next;
-          return next;
-        });
-        if (!updated) return false;
-        const saved: MovieRecord = updated;
+        const latest = moviesRef.current.find((m) => m.id === movieId);
+        if (!latest) return false;
+        const saved = mergeEnrichedMovie(latest, details);
+        setMovies((prev) =>
+          prev.map((m) => (m.id === movieId ? mergeEnrichedMovie(m, details) : m))
+        );
         syncUpsertMovie(saved);
         if (options.refresh && !options.silent) {
           showToast(`Updated details for “${saved.title}”.`);
